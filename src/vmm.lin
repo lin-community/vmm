@@ -18,16 +18,16 @@ import vmm.mem as vmm_mem
 import vmm.virtio as vmm_virtio
 
 // --- Layer 0: backend ---
-pub type VmmErrorKind = vmm_backend.VmmErrorKind
-pub type VmmError = vmm_backend.VmmError
-pub type Arch = vmm_backend.Arch
-pub type VmConfig = vmm_backend.VmConfig
-pub type MemoryRegionFlags = vmm_backend.MemoryRegionFlags
-pub type GuestMemMapping = vmm_backend.GuestMemMapping
-pub type VcpuRegs = vmm_backend.VcpuRegs
-pub type VcpuExit = vmm_backend.VcpuExit
-pub type BackendCapabilities = vmm_backend.BackendCapabilities
-pub type MockHypervisorBackend = vmm_backend.MockHypervisorBackend
+pub alias VmmErrorKind = vmm_backend.VmmErrorKind
+pub alias VmmError = vmm_backend.VmmError
+pub alias Arch = vmm_backend.Arch
+pub alias VmConfig = vmm_backend.VmConfig
+pub alias MemoryRegionFlags = vmm_backend.MemoryRegionFlags
+pub alias GuestMemMapping = vmm_backend.GuestMemMapping
+pub alias VcpuRegs = vmm_backend.VcpuRegs
+pub alias VcpuExit = vmm_backend.VcpuExit
+pub alias BackendCapabilities = vmm_backend.BackendCapabilities
+pub alias MockHypervisorBackend = vmm_backend.MockHypervisorBackend
 
 pub const MOCK_INSN_SIZE: I64 = vmm_backend.MOCK_INSN_SIZE
 pub const MOCK_OP_NOP: U8 = vmm_backend.MOCK_OP_NOP
@@ -55,11 +55,11 @@ pub fun EncodeMockInsn(out: List[U8], op: U8, size: U8, regA: U8, regB: U8, aux3
 
 // --- Layer 1: mem ---
 pub const GUEST_PAGE_SIZE: U64 = vmm_mem.GUEST_PAGE_SIZE
-pub type MemRegion = vmm_mem.MemRegion
-pub type GuestMemory = vmm_mem.GuestMemory
+pub alias MemRegion = vmm_mem.MemRegion
+pub alias GuestMemory = vmm_mem.GuestMemory
 
 // --- Layer 2: boot ---
-pub type LoadedKernel = vmm_boot.LoadedKernel
+pub alias LoadedKernel = vmm_boot.LoadedKernel
 
 pub fun LoadElf64(image: Slice[U8], var guestMem: GuestMemory) -> LoadedKernel ! VmmError {
 	vmm_boot.LoadElf64(image, var guestMem)
@@ -93,10 +93,10 @@ pub const CONSOLE_IRQ: U32 = vmm_virtio.CONSOLE_IRQ
 pub const BLK_IRQ: U32 = vmm_virtio.BLK_IRQ
 pub const NET_IRQ: U32 = vmm_virtio.NET_IRQ
 pub const RNG_IRQ: U32 = vmm_virtio.RNG_IRQ
-pub type VirtioConsole = vmm_virtio.VirtioConsole
-pub type VirtioRng = vmm_virtio.VirtioRng
+pub alias VirtioConsole = vmm_virtio.VirtioConsole
+pub alias VirtioRng = vmm_virtio.VirtioRng
 
 // --- Layer 3: machine ---
 pub const DEFAULT_RAM_BASE: U64 = vmm_machine.DEFAULT_RAM_BASE
-pub type RunStopReason = vmm_machine.RunStopReason
-pub type VmRunReport = vmm_machine.VmRunReport
+pub alias RunStopReason = vmm_machine.RunStopReason
+pub alias VmRunReport = vmm_machine.VmRunReport
