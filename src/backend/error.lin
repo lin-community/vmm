@@ -1,0 +1,125 @@
+//! Structured error types and little-endian byte helpers for `vmm.backend`.
+
+/// Categorized error kinds across all `vmm` layers.
+pub enum VmmErrorKind {
+	InvalidInput
+	InvalidState
+	OutOfBounds
+	AlreadyExists
+	NotFound
+	CapacityFull
+	ReadOnlyViolation
+	InvalidElf
+	DeviceError
+	HypervisorError
+	StepLimitExceeded
+}
+
+def VmmErrorKind: Eq, ToString {
+	pub fun Eq(self, other: VmmErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.InvalidInput => 0u8
+			.InvalidState => 1u8
+			.OutOfBounds => 2u8
+			.AlreadyExists => 3u8
+			.NotFound => 4u8
+			.CapacityFull => 5u8
+			.ReadOnlyViolation => 6u8
+			.InvalidElf => 7u8
+			.DeviceError => 8u8
+			.HypervisorError => 9u8
+			.StepLimitExceeded => 10u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidState => "invalid_state"
+			.OutOfBounds => "out_of_bounds"
+			.AlreadyExists => "already_exists"
+			.NotFound => "not_found"
+			.CapacityFull => "capacity_full"
+			.ReadOnlyViolation => "read_only_violation"
+			.InvalidElf => "invalid_elf"
+			.DeviceError => "device_error"
+			.HypervisorError => "hypervisor_error"
+			.StepLimitExceeded => "step_limit_exceeded"
+		}
+	}
+}
+
+/// Structured error returned by all `vmm` layers and `HypervisorBackend` implementations.
+pub struct VmmError {
+	pub kind: VmmErrorKind
+	pub message: String
+}
+
+def VmmError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs a `VmmError` with the specified kind and diagnostic message.
+pub fun NewVmmError(kind: VmmErrorKind, message: String) -> VmmError {
+	VmmError{ kind: kind; message: message }
+}
+
+/// Overflow-safe unsigned range check: verifies `[offset .. offset + len)` fits inside `[0 .. total)`.
+pub fun RangeWithinU64(total: U64, offset: U64, len: U64) -> Bool {
+	if offset > total {
+		return false
+	}
+	total - offset >= len
+}
+
+/// Overflow-safe signed slice range check: verifies `[offset .. offset + len)` fits in `[0 .. total)`.
+pub fun RangeWithinI64(total: I64, offset: I64, len: I64) -> Bool {
+	if offset < 0 || len < 0 || offset > total {
+		return false
+	}
+	total - offset >= len
+}
+
+/// Reads a little-endian `U16` from `buf` at `off` (caller ensures bounds).
+pub fun ReadU16Le(buf: Slice[U8], off: I64) -> U16 {
+	(buf[off] as U16) | ((buf[off + 1] as U16) << 8u16)
+}
+
+/// Reads a little-endian `U32` from `buf` at `off` (caller ensures bounds).
+pub fun ReadU32Le(buf: Slice[U8], off: I64) -> U32 {
+	(buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32) |
+		((buf[off + 3] as U32) << 24u32)
+}
+
+/// Reads a little-endian `U64` from `buf` at `off` (caller ensures bounds).
+pub fun ReadU64Le(buf: Slice[U8], off: I64) -> U64 {
+	let lo = ReadU32Le(buf, off) as U64
+	let hi = ReadU32Le(buf, off + 4) as U64
+	lo | (hi << 32u64)
+}
+
+/// Writes a little-endian `U16` into `dst` at `off` (caller ensures bounds).
+pub fun WriteU16Le(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = (v & 0xFFu16) as U8
+	dst[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
+}
+
+/// Writes a little-endian `U32` into `dst` at `off` (caller ensures bounds).
+pub fun WriteU32Le(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+/// Writes a little-endian `U64` into `dst` at `off` (caller ensures bounds).
+pub fun WriteU64Le(dst: Slice[U8], off: I64, v: U64) {
+	WriteU32Le(dst, off, (v & 0xFFFF_FFFFu64) as U32)
+	WriteU32Le(dst, off + 4, ((v >> 32u64) & 0xFFFF_FFFFu64) as U32)
+}

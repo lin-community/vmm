@@ -1,0 +1,106 @@
+//! VirtIO-Rng MMIO v2 entropy device (Device ID 4) using a deterministic seedable SplitMix64
+//! generator (100% pure Lin, cross-target reproducible for testing and simulation).
+
+import vmm.backend
+import vmm.mem
+
+/// VirtIO-Rng MMIO v2 device servicing Queue 0 entropy requests.
+pub struct VirtioRng {
+	pub transport: MmioTransport
+	state: U64
+	pub bytesGenerated: U64
+}
+
+def VirtioRng {
+	/// Creates a `VirtioRng` initialized with `seed` (defaults to a non-zero constant if `0`).
+	pub fun New(seed: U64) -> VirtioRng {
+		let s = if seed == 0u64 {
+			0x9E37_79B9_7F4A_7C15u64
+		} else {
+			seed
+		}
+		VirtioRng{
+			transport: MmioTransport.New(VIRTIO_DEV_RNG, 0u64, 1)
+			state: s
+			bytesGenerated: 0u64
+		}
+	}
+
+	/// Returns true when an unacknowledged VirtIO interrupt is pending.
+	pub fun HasPendingIrq(self) -> Bool {
+		self.transport.HasPendingIrq()
+	}
+
+	fun NextU64(var self) -> U64 {
+		self.state = self.state + 0x9E37_79B9_7F4A_7C15u64
+		var z = self.state
+		z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+		z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+		z ^ (z >> 31u64)
+	}
+
+	pub fun ReadMmio(self, offset: U64) -> U32 {
+		if offset < REG_CONFIG_BASE {
+			return self.transport.ReadCommonReg(offset)
+		}
+		0u32
+	}
+
+	pub fun WriteMmio(var self, offset: U64, val: U32, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		if offset >= REG_CONFIG_BASE {
+			return .Ok(.())
+		}
+		match self.transport.WriteCommonReg(offset, val) {
+			.Some(qIdx) => {
+				if qIdx == 0u32 {
+					try self.ProcessQueue(var guestMem)
+				}
+			}
+			.None => {}
+		}
+		.Ok(.())
+	}
+
+	/// Fills all writable guest descriptor buffers queued on Queue 0 with entropy bytes.
+	pub fun ProcessQueue(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		var q = self.transport.queues[0]
+		var processed = false
+		for true {
+			let nextOpt = try q.PopAvailChain(guestMem)
+			match nextOpt {
+				.None => break
+				.Some(chain) => {
+					var totalWritten: U32 = 0u32
+					var i: I64 = 0
+					for i < chain.descs.Len() {
+						let d = chain.descs[i]
+						if d.IsWriteOnly() && d.len > 0u32 {
+							let n = d.len as I64
+							let tmp = List[U8].WithCapacity(n)
+							var k: I64 = 0
+							var word: U64 = 0u64
+							for k < n {
+								if k % 8 == 0 {
+									word = self.NextU64()
+								}
+								tmp.Push(((word >> ((k % 8 * 8) as U64)) & 0xFFu64) as U8)
+								k += 1
+							}
+							try guestMem.WriteBytes(d.addr, tmp.AsSlice())
+							totalWritten += d.len
+							self.bytesGenerated += d.len as U64
+						}
+						i += 1
+					}
+					try q.PushUsed(var guestMem, chain.headIdx, totalWritten)
+					processed = true
+				}
+			}
+		}
+		self.transport.queues[0] = q
+		if processed {
+			self.transport.RaiseUsedIrq()
+		}
+		.Ok(.())
+	}
+}

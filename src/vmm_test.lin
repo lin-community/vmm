@@ -1,0 +1,554 @@
+@file:When(BuildTarget.IS_TEST)
+
+import fs_bare
+import net_bare
+import std.testing
+import vmm.machine as vmm_machine
+import vmm.virtio as vmm_virtio
+
+fun MustOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun ZeroList(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun EmitVirtioSetupQueue(
+	prog: List[U8],
+	baseGpa: U64,
+	qSel: U32,
+	qNum: U32,
+	descGpa: U64,
+	availGpa: U64,
+	usedGpa: U64,
+) {
+	// r0 = device MMIO base GPA
+	EncodeMockInsn(prog, MOCK_OP_MOV_IMM, 8u8, 0u8, 0u8, 0u32, baseGpa)
+	// STATUS = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK (15)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_STATUS as U32, 15u64)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_SEL as U32, qSel as U64)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NUM as U32, qNum as U64)
+	EncodeMockInsn(
+		prog,
+		MOCK_OP_MMIO_WRITE,
+		4u8,
+		0u8,
+		0u8,
+		vmm_virtio.REG_QUEUE_DESC_LOW as U32,
+		descGpa & 0xFFFF_FFFFu64,
+	)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_DESC_HIGH as U32, descGpa >> 32u64)
+	EncodeMockInsn(
+		prog,
+		MOCK_OP_MMIO_WRITE,
+		4u8,
+		0u8,
+		0u8,
+		vmm_virtio.REG_QUEUE_DRIVER_LOW as U32,
+		availGpa & 0xFFFF_FFFFu64,
+	)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_DRIVER_HIGH as U32, availGpa >> 32u64)
+	EncodeMockInsn(
+		prog,
+		MOCK_OP_MMIO_WRITE,
+		4u8,
+		0u8,
+		0u8,
+		vmm_virtio.REG_QUEUE_DEVICE_LOW as U32,
+		usedGpa & 0xFFFF_FFFFu64,
+	)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_DEVICE_HIGH as U32, usedGpa >> 32u64)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_READY as U32, 1u64)
+}
+
+fun WriteDescEntry(var gm: GuestMemory, descBase: U64, idx: U64, addr: U64, len: U32, flags: U16, next: U16) {
+	let off = descBase + idx * 16u64
+	MustOk(gm.WriteU64Le(off, addr))
+	MustOk(gm.WriteU32Le(off + 8u64, len))
+	MustOk(gm.WriteU16Le(off + 12u64, flags))
+	MustOk(gm.WriteU16Le(off + 14u64, next))
+}
+
+@Test
+fun TestGuestMemorySparseBoundsAndDirtyTracking(t: ^testing.Test) {
+	var gm = GuestMemory.New()
+	let s0 = MustOk(gm.AddRegion(0x1000_0000u64, 16384u64, MemoryRegionFlags.ReadWriteExec()))
+	let s1 = MustOk(gm.AddRegion(0x2000_0000u64, 4096u64, MemoryRegionFlags.ReadOnly()))
+	t.Equal(s0, 0u32)
+	t.Equal(s1, 1u32)
+	t.Equal(gm.RegionCount(), 2)
+	t.Equal(gm.TotalSize(), 20480u64)
+
+	// Overlapping region rejected.
+	match gm.AddRegion(0x1000_2000u64, 4096u64, MemoryRegionFlags.ReadWriteExec()) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.AlreadyExists)
+		.Ok(_) => panic "expected overlap rejection"
+	}
+
+	// Write across two 4 KiB pages -> dirty count == 2.
+	MustOk(gm.WriteU64Le(0x1000_0FFCu64, 0x1122_3344_5566_7788u64))
+	t.Equal(MustOk(gm.ReadU64Le(0x1000_0FFCu64)), 0x1122_3344_5566_7788u64)
+	t.Equal(gm.TotalDirtyPages(), 2)
+	t.Equal(gm.ClearDirtyPages(), 2)
+	t.Equal(gm.TotalDirtyPages(), 0)
+
+	// Read-only region rejects write without panicking.
+	match gm.WriteU32Le(0x2000_0000u64, 0xDEAD_BEEFu32) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.ReadOnlyViolation)
+		.Ok(_) => panic "expected ReadOnlyViolation"
+	}
+
+	// OOB / unmapped gap read/write rejected without panicking.
+	match gm.ReadU32Le(0x1500_0000u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "expected OutOfBounds"
+	}
+	match gm.WriteU64Le(0x1000_3FFCu64, 1u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "expected boundary OutOfBounds"
+	}
+}
+
+@Test
+fun TestElf64LoaderValidationAndBssZeroFill(t: ^testing.Test) {
+	var gm = MustOk(GuestMemory.Contiguous(DEFAULT_RAM_BASE, 65536u64))
+	// Pre-poison BSS target area so we verify BSS zero-fill actually zeroes it.
+	MustOk(gm.WriteU32Le(DEFAULT_RAM_BASE + 0x1008u64, 0xCAFE_BABEu32))
+
+	let code = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+	let elf = BuildMinimalElf64(Arch.Aarch64, DEFAULT_RAM_BASE + 0x1000u64, DEFAULT_RAM_BASE + 0x1000u64, code, 64u64)
+	let loaded = MustOk(LoadElf64(elf.AsSlice(), var gm))
+	t.Equal(loaded.entryPoint, DEFAULT_RAM_BASE + 0x1000u64)
+	t.Equal(loaded.segmentsLoaded, 1)
+	t.Equal(loaded.totalBytesLoaded, 64u64)
+	t.Equal(loaded.arch, Arch.Aarch64)
+	t.Equal(MustOk(gm.ReadU32Le(DEFAULT_RAM_BASE + 0x1000u64)), 0x0403_0201u32)
+	// BSS tail was zeroed!
+	t.Equal(MustOk(gm.ReadU32Le(DEFAULT_RAM_BASE + 0x1008u64)), 0u32)
+
+	// Bad magic rejected.
+	let badElf = BuildMinimalElf64(Arch.X86_64, DEFAULT_RAM_BASE, DEFAULT_RAM_BASE, code, 8u64)
+	badElf[0] = 0u8
+	match LoadElf64(badElf.AsSlice(), var gm) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidElf)
+		.Ok(_) => panic "expected InvalidElf for bad magic"
+	}
+
+	// Segment outside guest RAM rejected cleanly.
+	let oobElf = BuildMinimalElf64(Arch.X86_64, 0x9000_0000u64, 0x9000_0000u64, code, 8u64)
+	match LoadElf64(oobElf.AsSlice(), var gm) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "expected OutOfBounds for OOB ELF segment"
+	}
+
+	// Raw kernel loader works cleanly.
+	let rawLoaded = MustOk(LoadRawKernel(b"RAWK", DEFAULT_RAM_BASE + 0x2000u64, Arch.Riscv64, var gm))
+	t.Equal(rawLoaded.entryPoint, DEFAULT_RAM_BASE + 0x2000u64)
+	t.Equal(MustOk(gm.ReadU8(DEFAULT_RAM_BASE + 0x2000u64)), 0x52u8)
+}
+
+@Test
+fun TestVirtioSplitQueueCycleGuard(t: ^testing.Test) {
+	var gm = MustOk(GuestMemory.Contiguous(DEFAULT_RAM_BASE, 65536u64))
+	let descBase = DEFAULT_RAM_BASE + 0x1000u64
+	let availBase = DEFAULT_RAM_BASE + 0x2000u64
+	let usedBase = DEFAULT_RAM_BASE + 0x3000u64
+
+	// Construct a malicious self-referencing cyclic descriptor: desc[0].next = 0 with F_NEXT!
+	WriteDescEntry(var gm, descBase, 0u64, DEFAULT_RAM_BASE + 0x4000u64, 16u32, vmm_virtio.VRING_DESC_F_NEXT, 0u16)
+	MustOk(gm.WriteU16Le(availBase + 2u64, 1u16))
+	MustOk(gm.WriteU16Le(availBase + 4u64, 0u16))
+
+	var rng = VirtioRng.New(42u64)
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_SEL, 0u32, var gm))
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_NUM, 8u32, var gm))
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_DESC_LOW, (descBase & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_DRIVER_LOW, (availBase & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_DEVICE_LOW, (usedBase & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(rng.WriteMmio(vmm_virtio.REG_QUEUE_READY, 1u32, var gm))
+
+	match rng.WriteMmio(vmm_virtio.REG_QUEUE_NOTIFY, 0u32, var gm) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.DeviceError)
+		.Ok(_) => panic "expected cyclic descriptor chain rejection"
+	}
+}
+
+@Test
+fun TestEndToEndMicroVmElfBootVirtioBlkNetConsoleRng(t: ^testing.Test) {
+	// 1. Prepare Stage A fs-bare BlockDevice (16 * 4KiB = 64 KiB) formatted with real FsBare!
+	let diskBuf = ZeroList(16 * fs_bare.FS_BLOCK_SIZE)
+	var blkDev = MustOk(fs_bare.MemoryBlockDevice.New(diskBuf.AsSlice(), fs_bare.FS_BLOCK_SIZE))
+	_ = MustOk(fs_bare.FsBare.Format(var blkDev))
+
+	// 2. Prepare Stage A net-bare LoopbackNetDevice pair (guest NIC <-> host peer NIC).
+	let guestMac: Array[U8, 6] = [0x02u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x01u8]
+	let peerMac: Array[U8, 6] = [0x02u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x02u8]
+	let guestNic = net_bare.LoopbackNetDevice.New(guestMac, net_bare.DEFAULT_MTU)
+	var peerNic = net_bare.LoopbackNetDevice.New(peerMac, net_bare.DEFAULT_MTU)
+
+	// Pre-inject a reply Ethernet frame from peer into guest NIC's RX ring!
+	let peerReplyFrame = b"\x02\x10\x20\x30\x40\x01\x02\x10\x20\x30\x40\x02\x88\xB5hello-from-host-peer"
+	t.Assert(peerNic.SendFrame(peerReplyFrame))
+
+	// 3. Create MicroVm with MockHypervisorBackend + 256 KiB RAM.
+	let ramBase = DEFAULT_RAM_BASE
+	let cfg = VmConfig.Default(Arch.Aarch64, 256u64 * 1024u64)
+	var hyp = MockHypervisorBackend.New()
+	t.Equal(hyp.Capabilities().name, "mock-hypervisor")
+	var vm = MustOk(vmm_machine.MicroVm[MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp,
+		cfg,
+		ramBase,
+		blkDev,
+		guestNic,
+		0xCAFE_1234u64,
+	))
+	// Deliver peer's TX frame into vm.bus.net.device's RX ring via net_bare.TransferLoopback.
+	t.Equal(net_bare.TransferLoopback(var peerNic, var vm.bus.net.device), 1)
+
+	// Memory layout inside 256 KiB guest RAM:
+	//   +0x001000: ELF64 guest code
+	//   +0x010000: Console TX queue (desc/avail/used) & TX buffer ("vmm-guest: boot ok\n")
+	//   +0x014000: Blk queue (desc/avail/used), req headers, write/read 512B buffers, status bytes
+	//   +0x018000: Net RX/TX queues & TX/RX frame buffers
+	//   +0x01C000: Rng queue & 16B entropy output buffer
+	let codeGpa = ramBase + 0x001000u64
+
+	let conDesc = ramBase + 0x010000u64
+	let conAvail = ramBase + 0x010400u64
+	let conUsed = ramBase + 0x010800u64
+	let conBuf = ramBase + 0x010C00u64
+	let conMsg = b"vmm-guest: boot ok\n"
+	MustOk(vm.memory.WriteBytes(conBuf, conMsg))
+	WriteDescEntry(var vm.memory, conDesc, 0u64, conBuf, conMsg.Len() as U32, 0u16, 0u16)
+	MustOk(vm.memory.WriteU16Le(conAvail + 2u64, 1u16))
+	MustOk(vm.memory.WriteU16Le(conAvail + 4u64, 0u16))
+
+	// Blk descriptors:
+	//   chain 0 (desc 0->1->2): VIRTIO_BLK_T_OUT (write 512B to sector 16 -> block 2, safe after FsBare superblocks!)
+	//   chain 1 (desc 3->4):    VIRTIO_BLK_T_FLUSH (triggers fs_bare.BlockDevice.Sync())
+	//   chain 2 (desc 5->6->7): VIRTIO_BLK_T_IN  (read back 512B from sector 16 into blkReadBuf)
+	let blkDesc = ramBase + 0x014000u64
+	let blkAvail = ramBase + 0x014400u64
+	let blkUsed = ramBase + 0x014800u64
+	let blkHdrOut = ramBase + 0x014C00u64
+	let blkWriteBuf = ramBase + 0x015000u64
+	let blkReadBuf = ramBase + 0x015400u64
+	let blkHdrFlush = ramBase + 0x015800u64
+	let blkHdrIn = ramBase + 0x015820u64
+	let blkStatusOut = ramBase + 0x015900u64
+	let blkStatusFlush = ramBase + 0x015901u64
+	let blkStatusIn = ramBase + 0x015902u64
+
+	// Prepare write header (type=OUT, sector=16) + 512B payload starting with "LIN-VMM-BLK-DATA".
+	MustOk(vm.memory.WriteU32Le(blkHdrOut, vmm_virtio.VIRTIO_BLK_T_OUT))
+	MustOk(vm.memory.WriteU64Le(blkHdrOut + 8u64, 16u64))
+	MustOk(vm.memory.WriteBytes(blkWriteBuf, b"LIN-VMM-BLK-DATA"))
+	MustOk(vm.memory.WriteU32Le(blkHdrFlush, vmm_virtio.VIRTIO_BLK_T_FLUSH))
+	MustOk(vm.memory.WriteU32Le(blkHdrIn, vmm_virtio.VIRTIO_BLK_T_IN))
+	MustOk(vm.memory.WriteU64Le(blkHdrIn + 8u64, 16u64))
+	// Pre-fill statuses with 0xFF so we prove device overwrote them with S_OK (0).
+	MustOk(vm.memory.WriteU8(blkStatusOut, 0xFFu8))
+	MustOk(vm.memory.WriteU8(blkStatusFlush, 0xFFu8))
+	MustOk(vm.memory.WriteU8(blkStatusIn, 0xFFu8))
+
+	WriteDescEntry(var vm.memory, blkDesc, 0u64, blkHdrOut, 16u32, vmm_virtio.VRING_DESC_F_NEXT, 1u16)
+	WriteDescEntry(var vm.memory, blkDesc, 1u64, blkWriteBuf, 512u32, vmm_virtio.VRING_DESC_F_NEXT, 2u16)
+	WriteDescEntry(var vm.memory, blkDesc, 2u64, blkStatusOut, 1u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+
+	WriteDescEntry(var vm.memory, blkDesc, 3u64, blkHdrFlush, 16u32, vmm_virtio.VRING_DESC_F_NEXT, 4u16)
+	WriteDescEntry(var vm.memory, blkDesc, 4u64, blkStatusFlush, 1u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+
+	WriteDescEntry(var vm.memory, blkDesc, 5u64, blkHdrIn, 16u32, vmm_virtio.VRING_DESC_F_NEXT, 6u16)
+	WriteDescEntry(
+		var vm.memory,
+		blkDesc,
+		6u64,
+		blkReadBuf,
+		512u32,
+		vmm_virtio.VRING_DESC_F_NEXT | vmm_virtio.VRING_DESC_F_WRITE,
+		7u16,
+	)
+	WriteDescEntry(var vm.memory, blkDesc, 7u64, blkStatusIn, 1u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+
+	MustOk(vm.memory.WriteU16Le(blkAvail + 2u64, 3u16))
+	MustOk(vm.memory.WriteU16Le(blkAvail + 4u64, 0u16))
+	MustOk(vm.memory.WriteU16Le(blkAvail + 6u64, 3u16))
+	MustOk(vm.memory.WriteU16Le(blkAvail + 8u64, 5u16))
+
+	// Net Queue 0 (RX) & Queue 1 (TX) setup.
+	let netRxDesc = ramBase + 0x018000u64
+	let netRxAvail = ramBase + 0x018200u64
+	let netRxUsed = ramBase + 0x018400u64
+	let netRxBuf = ramBase + 0x018600u64
+	WriteDescEntry(var vm.memory, netRxDesc, 0u64, netRxBuf, 256u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+	MustOk(vm.memory.WriteU16Le(netRxAvail + 2u64, 1u16))
+	MustOk(vm.memory.WriteU16Le(netRxAvail + 4u64, 0u16))
+
+	let netTxDesc = ramBase + 0x019000u64
+	let netTxAvail = ramBase + 0x019200u64
+	let netTxUsed = ramBase + 0x019400u64
+	let netTxBuf = ramBase + 0x019600u64
+	let guestTxFrame = b"\x02\x10\x20\x30\x40\x02\x02\x10\x20\x30\x40\x01\x88\xB5hello-from-guest-vm"
+	// 12B zero virtio_net_hdr_v1 followed by raw Ethernet frame.
+	MustOk(vm.memory.WriteBytes(netTxBuf + 12u64, guestTxFrame))
+	WriteDescEntry(var vm.memory, netTxDesc, 0u64, netTxBuf, (12 + guestTxFrame.Len()) as U32, 0u16, 0u16)
+	MustOk(vm.memory.WriteU16Le(netTxAvail + 2u64, 1u16))
+	MustOk(vm.memory.WriteU16Le(netTxAvail + 4u64, 0u16))
+
+	// Rng Queue 0 setup (16 bytes entropy).
+	let rngDesc = ramBase + 0x01C000u64
+	let rngAvail = ramBase + 0x01C200u64
+	let rngUsed = ramBase + 0x01C400u64
+	let rngBuf = ramBase + 0x01C600u64
+	WriteDescEntry(var vm.memory, rngDesc, 0u64, rngBuf, 16u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+	MustOk(vm.memory.WriteU16Le(rngAvail + 2u64, 1u16))
+	MustOk(vm.memory.WriteU16Le(rngAvail + 4u64, 0u16))
+
+	// 4. Build synthetic ELF64 guest program driving all 4 VirtIO devices + IO/IRQ exits + Shutdown!
+	let prog: List[U8] = []
+	// Read VirtIO-Blk MAGIC_VALUE into r1 and DEVICE_ID into r2.
+	EncodeMockInsn(prog, MOCK_OP_MMIO_READ, 4u8, 1u8, 0u8, 0u32, BLK_MMIO_BASE + vmm_virtio.REG_MAGIC_VALUE)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_READ, 4u8, 2u8, 0u8, 0u32, BLK_MMIO_BASE + vmm_virtio.REG_DEVICE_ID)
+	// Setup & notify Console TX queue (queue 1).
+	EmitVirtioSetupQueue(prog, CONSOLE_MMIO_BASE, 1u32, 8u32, conDesc, conAvail, conUsed)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NOTIFY as U32, 1u64)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_INTERRUPT_ACK as U32, 1u64)
+	// Setup & notify Blk queue (queue 0): executes OUT + FLUSH + IN!
+	EmitVirtioSetupQueue(prog, BLK_MMIO_BASE, 0u32, 16u32, blkDesc, blkAvail, blkUsed)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NOTIFY as U32, 0u64)
+	// Setup & notify Net RX (queue 0) and TX (queue 1).
+	EmitVirtioSetupQueue(prog, NET_MMIO_BASE, 0u32, 8u32, netRxDesc, netRxAvail, netRxUsed)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NOTIFY as U32, 0u64)
+	EmitVirtioSetupQueue(prog, NET_MMIO_BASE, 1u32, 8u32, netTxDesc, netTxAvail, netTxUsed)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NOTIFY as U32, 1u64)
+	// Setup & notify Rng queue (queue 0).
+	EmitVirtioSetupQueue(prog, RNG_MMIO_BASE, 0u32, 8u32, rngDesc, rngAvail, rngUsed)
+	EncodeMockInsn(prog, MOCK_OP_MMIO_WRITE, 4u8, 0u8, 0u8, vmm_virtio.REG_QUEUE_NOTIFY as U32, 0u64)
+	// Exercise legacy I/O port + IrqWindow + clean Shutdown.
+	EncodeMockInsn(prog, MOCK_OP_IO_OUT, 1u8, 0u8, 0u8, 0x3F8u32, 0x41u64)
+	EncodeMockInsn(prog, MOCK_OP_IRQ_WINDOW, 0u8, 0u8, 0u8, 0u32, 0u64)
+	EncodeMockInsn(prog, MOCK_OP_SHUTDOWN, 0u8, 0u8, 0u8, 0u32, 0u64)
+
+	let elfImage = BuildMinimalElf64(Arch.Aarch64, codeGpa, codeGpa, prog.AsSlice(), prog.Len() as U64)
+	let loaded = MustOk(vm.LoadElf64Kernel(elfImage.AsSlice()))
+	t.Equal(loaded.entryPoint, codeGpa)
+
+	// 5. Boot & run MicroVM to clean Shutdown!
+	let report = MustOk(vm.RunVcpu(0u32, 256u64))
+	t.Equal(report.stopReason, RunStopReason.Shutdown)
+	t.Assert(report.mmioReads >= 2u64)
+	t.Assert(report.mmioWrites >= 50u64)
+	t.Assert(report.irqsInjected >= 4u64)
+	t.Equal(report.ioOuts, 1u64)
+	t.Equal(report.irqWindows, 1u64)
+	t.Equal(vm.ioPortLastOutPort, 0x3F8u16)
+	t.Equal(vm.ioPortLastOutVal, 0x41u64)
+
+	// Verify guest MMIO discovery registers captured by vCPU 0.
+	let finalRegs = MustOk(vm.backend.GetRegs(vm.vmId, 0u32))
+	t.Equal(finalRegs.gpr[1], VIRTIO_MMIO_MAGIC as U64)
+	t.Equal(finalRegs.gpr[2], VIRTIO_DEV_BLK as U64)
+
+	// Verify VirtIO-Console serial output received by host!
+	let consoleOut = vm.bus.console.TakeGuestOutput()
+	t.Equal(consoleOut.Len(), conMsg.Len())
+	var i: I64 = 0
+	for i < conMsg.Len() {
+		t.Equal(consoleOut[i], conMsg[i])
+		i += 1
+	}
+
+	// Verify VirtIO-Blk write + flush + readback through fs-bare BlockDevice!
+	t.Equal(vm.bus.blk.writesProcessed, 1u64)
+	t.Equal(vm.bus.blk.flushesProcessed, 1u64)
+	t.Equal(vm.bus.blk.readsProcessed, 1u64)
+	t.Equal(MustOk(vm.memory.ReadU8(blkStatusOut)), vmm_virtio.VIRTIO_BLK_S_OK)
+	t.Equal(MustOk(vm.memory.ReadU8(blkStatusFlush)), vmm_virtio.VIRTIO_BLK_S_OK)
+	t.Equal(MustOk(vm.memory.ReadU8(blkStatusIn)), vmm_virtio.VIRTIO_BLK_S_OK)
+	let readBack: Array[U8, 16] = Array.Zero()
+	MustOk(vm.memory.ReadBytes(blkReadBuf, readBack.AsSlice()))
+	let expectedBlk = b"LIN-VMM-BLK-DATA"
+	i = 0
+	for i < 16 {
+		t.Equal(readBack[i], expectedBlk[i])
+		i += 1
+	}
+	// Verify underlying fs-bare MemoryBlockDevice actually persisted the data and synced!
+	t.Assert(vm.bus.blk.device.SyncCount() >= 1)
+
+	// Verify VirtIO-Net frame exchange through net-bare LoopbackNetDevice!
+	t.Equal(vm.bus.net.txFramesSent, 1u64)
+	t.Equal(vm.bus.net.rxFramesDelivered, 1u64)
+	// Deliver guest TX frame to peer and check exact bytes!
+	t.Equal(net_bare.TransferLoopback(var vm.bus.net.device, var peerNic), 1)
+	let peerGot: Array[U8, 128] = Array.Zero()
+	let peerGotLen = peerNic.RecvFrame(peerGot.AsSlice())
+	t.Equal(peerGotLen, guestTxFrame.Len())
+	i = 0
+	for i < guestTxFrame.Len() {
+		t.Equal(peerGot[i], guestTxFrame[i])
+		i += 1
+	}
+	// Check guest received peer's reply frame right after the 12-byte virtio_net_hdr_v1!
+	let guestGot: Array[U8, 64] = Array.Zero()
+	MustOk(vm.memory.ReadBytes(netRxBuf + 12u64, guestGot.AsSlice()[0..peerReplyFrame.Len()]))
+	i = 0
+	for i < peerReplyFrame.Len() {
+		t.Equal(guestGot[i], peerReplyFrame[i])
+		i += 1
+	}
+
+	// Verify VirtIO-Rng produced 16 non-zero entropy bytes!
+	t.Equal(vm.bus.rng.bytesGenerated, 16u64)
+	let ent0 = MustOk(vm.memory.ReadU64Le(rngBuf))
+	let ent1 = MustOk(vm.memory.ReadU64Le(rngBuf + 8u64))
+	t.Assert(ent0 != 0u64 && ent1 != 0u64 && ent0 != ent1)
+
+	// Verify clean Destroy lifecycle.
+	MustOk(vm.Destroy())
+	match vm.RunVcpu(0u32, 1u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidState)
+		.Ok(_) => panic "expected InvalidState after Destroy"
+	}
+}
+
+@Test
+fun TestVirtioConsoleRxBlkErrorStatusesAndNetConfig(t: ^testing.Test) {
+	var gm = MustOk(GuestMemory.Contiguous(DEFAULT_RAM_BASE, 65536u64))
+
+	// 1. VirtIO-Console host -> guest RX ring delivery.
+	var con = VirtioConsole.New()
+	t.Equal(con.ReadMmio(vmm_virtio.REG_MAGIC_VALUE), VIRTIO_MMIO_MAGIC)
+	t.Equal(con.ReadMmio(vmm_virtio.REG_VERSION), VIRTIO_MMIO_VERSION)
+	t.Equal(con.ReadMmio(vmm_virtio.REG_DEVICE_ID), VIRTIO_DEV_CONSOLE)
+	let pushed = con.PushHostInput(b"hi-guest")
+	t.Equal(pushed, 8)
+
+	let cDesc = DEFAULT_RAM_BASE + 0x1000u64
+	let cAvail = DEFAULT_RAM_BASE + 0x1200u64
+	let cUsed = DEFAULT_RAM_BASE + 0x1400u64
+	let cRxBuf = DEFAULT_RAM_BASE + 0x1600u64
+	WriteDescEntry(var gm, cDesc, 0u64, cRxBuf, 16u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+	MustOk(gm.WriteU16Le(cAvail + 2u64, 1u16))
+	MustOk(gm.WriteU16Le(cAvail + 4u64, 0u16))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_SEL, 0u32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_NUM, 8u32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_DESC_LOW, (cDesc & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_DRIVER_LOW, (cAvail & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_DEVICE_LOW, (cUsed & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_READY, 1u32, var gm))
+	MustOk(con.WriteMmio(vmm_virtio.REG_QUEUE_NOTIFY, 0u32, var gm))
+	t.Assert(con.HasPendingIrq())
+	t.Equal(MustOk(gm.ReadU32Le(cUsed + 8u64)), 8u32)
+	let gotRx: Array[U8, 8] = Array.Zero()
+	MustOk(gm.ReadBytes(cRxBuf, gotRx.AsSlice()))
+	let expRx = b"hi-guest"
+	var i: I64 = 0
+	for i < 8 {
+		t.Equal(gotRx[i], expRx[i])
+		i += 1
+	}
+
+	// 2. VirtIO-Blk config space, GET_ID, OOB sector -> IOERR, and unknown type -> UNSUPP.
+	let diskBuf = ZeroList(4 * fs_bare.FS_BLOCK_SIZE)
+	let blkDev = MustOk(fs_bare.MemoryBlockDevice.New(diskBuf.AsSlice(), fs_bare.FS_BLOCK_SIZE))
+	var blk = vmm_virtio.VirtioBlk[fs_bare.MemoryBlockDevice].New(blkDev)
+	t.Equal(blk.CapacitySectors(), 32u64)
+	t.Equal(blk.ReadMmio(vmm_virtio.REG_CONFIG_BASE), 32u32)
+
+	let bDesc = DEFAULT_RAM_BASE + 0x2000u64
+	let bAvail = DEFAULT_RAM_BASE + 0x2200u64
+	let bUsed = DEFAULT_RAM_BASE + 0x2400u64
+	let bHdr = DEFAULT_RAM_BASE + 0x2600u64
+	let bData = DEFAULT_RAM_BASE + 0x2800u64
+	let bSt = DEFAULT_RAM_BASE + 0x2A00u64
+	// Out-of-bounds sector 9999 -> VIRTIO_BLK_S_IOERR.
+	MustOk(gm.WriteU32Le(bHdr, vmm_virtio.VIRTIO_BLK_T_IN))
+	MustOk(gm.WriteU64Le(bHdr + 8u64, 9999u64))
+	WriteDescEntry(var gm, bDesc, 0u64, bHdr, 16u32, vmm_virtio.VRING_DESC_F_NEXT, 1u16)
+	WriteDescEntry(
+		var gm,
+		bDesc,
+		1u64,
+		bData,
+		512u32,
+		vmm_virtio.VRING_DESC_F_NEXT | vmm_virtio.VRING_DESC_F_WRITE,
+		2u16,
+	)
+	WriteDescEntry(var gm, bDesc, 2u64, bSt, 1u32, vmm_virtio.VRING_DESC_F_WRITE, 0u16)
+	MustOk(gm.WriteU16Le(bAvail + 2u64, 1u16))
+	MustOk(gm.WriteU16Le(bAvail + 4u64, 0u16))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_SEL, 0u32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_NUM, 8u32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_DESC_LOW, (bDesc & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_DRIVER_LOW, (bAvail & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_DEVICE_LOW, (bUsed & 0xFFFF_FFFFu64) as U32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_READY, 1u32, var gm))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_NOTIFY, 0u32, var gm))
+	t.Equal(MustOk(gm.ReadU8(bSt)), vmm_virtio.VIRTIO_BLK_S_IOERR)
+
+	// Unsupported request type -> VIRTIO_BLK_S_UNSUPP.
+	MustOk(gm.WriteU32Le(bHdr, 99u32))
+	MustOk(gm.WriteU16Le(bAvail + 6u64, 0u16))
+	MustOk(gm.WriteU16Le(bAvail + 2u64, 2u16))
+	MustOk(blk.WriteMmio(vmm_virtio.REG_QUEUE_NOTIFY, 0u32, var gm))
+	t.Equal(MustOk(gm.ReadU8(bSt)), vmm_virtio.VIRTIO_BLK_S_UNSUPP)
+
+	// 3. VirtIO-Net config space MAC & MTU reporting.
+	let mac: Array[U8, 6] = [0x02u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8]
+	let nic = net_bare.LoopbackNetDevice.New(mac, 1400)
+	let vnet = vmm_virtio.VirtioNet[net_bare.LoopbackNetDevice].New(nic)
+	t.Equal(vnet.ReadMmio(vmm_virtio.REG_CONFIG_BASE + 0u64), 0xCCBB_AA02u32)
+	t.Equal(vnet.ReadMmio(vmm_virtio.REG_CONFIG_BASE + 4u64), 0x0001_EEDDu32)
+	t.Equal(vnet.ReadMmio(vmm_virtio.REG_CONFIG_BASE + 8u64) >> 16u32, 1400u32)
+}
+
+@Test
+fun TestHypervisorBackendHltIoInUnmapAndStepLimit(t: ^testing.Test) {
+	let diskBuf = ZeroList(2 * fs_bare.FS_BLOCK_SIZE)
+	let blkDev = MustOk(fs_bare.MemoryBlockDevice.New(diskBuf.AsSlice(), fs_bare.FS_BLOCK_SIZE))
+	let nic = net_bare.LoopbackNetDevice.New([0x02u8, 0u8, 0u8, 0u8, 0u8, 1u8], net_bare.DEFAULT_MTU)
+	var hyp = MockHypervisorBackend.New()
+	var vm = MustOk(vmm_machine.MicroVm[MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp,
+		VmConfig.Default(Arch.X86_64, 65536u64),
+		DEFAULT_RAM_BASE,
+		blkDev,
+		nic,
+		7u64,
+	))
+	let prog: List[U8] = []
+	EncodeMockInsn(prog, MOCK_OP_IO_IN, 1u8, 3u8, 0u8, 0x3FDu32, 0u64)
+	EncodeMockInsn(prog, MOCK_OP_INTERRUPTED, 0u8, 0u8, 0u8, 0u32, 0u64)
+	EncodeMockInsn(prog, MOCK_OP_HLT, 0u8, 0u8, 0u8, 0u32, 0u64)
+	_ = MustOk(vm.LoadRawKernel(prog.AsSlice(), DEFAULT_RAM_BASE + 0x100u64))
+
+	// Step limit 1 stops after IoIn without halting.
+	let r1 = MustOk(vm.RunVcpu(0u32, 1u64))
+	t.Equal(r1.stopReason, RunStopReason.StepLimit)
+	t.Equal(r1.ioIns, 1u64)
+
+	// Continuing runs Interrupted then Hlt cleanly.
+	let r2 = MustOk(vm.RunVcpu(0u32, 10u64))
+	t.Equal(r2.stopReason, RunStopReason.Halted)
+	t.Equal(r2.interrupts, 1u64)
+
+	// UnmapMemory slot 0 succeeds; unmapping again returns NotFound.
+	MustOk(vm.backend.UnmapMemory(vm.vmId, 0u32))
+	match vm.backend.UnmapMemory(vm.vmId, 0u32) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.NotFound)
+		.Ok(_) => panic "expected NotFound on double unmap"
+	}
+	MustOk(vm.Destroy())
+}

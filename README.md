@@ -1,0 +1,105 @@
+# vmm
+
+English | [简体中文](README.zh-CN.md)
+
+Platform-agnostic pure-Lin microVM orchestrator that freezes the `HypervisorBackend` DIP contract (consumed by `hvf`, `kvm`, and `oci-runtime`), featuring a strictly acyclic layered DAG architecture, `GuestMemory` with dirty-page tracking, an ELF64/raw-kernel boot loader, VirtIO MMIO v2 devices (`VirtioConsole`, `VirtioBlk`, `VirtioNet`, `VirtioRng`), and a complete offline `MockHypervisorBackend`. Requires Lin `>=0.22.0`.
+
+## Layered Acyclic DAG Architecture (`0` Import Cycles)
+
+```text
+Layer 4 (facade):  vmm               (src/vmm.lin)
+                     │
+Layer 3 (machine): vmm.machine       (src/machine/microvm.lin)
+                     │
+Layer 2 (devices): vmm.virtio ───────┐  (src/virtio/{mmio,console,blk,net,rng,bus}.lin)
+        (boot):    vmm.boot ─────────┤  (src/boot/elf.lin)
+                     │               │
+Layer 1 (memory):  vmm.mem ──────────┘  (src/mem/guest_mem.lin)
+                     │
+Layer 0 (leaf):    vmm.backend          (src/backend/{error,hypervisor}.lin)
+```
+
+- **Zero Duplication**: `VirtioBlk[D]` directly reuses `lin-community/fs-bare`'s `BlockDevice` DIP trait, and `VirtioNet[N]` directly reuses `lin-community/net-bare`'s `NetDevice` DIP trait.
+
+## Frozen `HypervisorBackend` DIP Contract (`vmm.backend`)
+
+```lin
+pub trait HypervisorBackend {
+	pub fun Capabilities(self) -> BackendCapabilities
+	pub fun CreateVm(var self, config: VmConfig) -> U32 ! VmmError
+	pub fun DestroyVm(var self, vmId: U32) -> Unit ! VmmError
+	pub fun MapMemory(var self, vmId: U32, mapping: GuestMemMapping, hostBacking: List[U8]) -> Unit ! VmmError
+	pub fun UnmapMemory(var self, vmId: U32, slotId: U32) -> Unit ! VmmError
+	pub fun CreateVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError
+	pub fun GetRegs(self, vmId: U32, vcpuId: U32) -> VcpuRegs ! VmmError
+	pub fun SetRegs(var self, vmId: U32, vcpuId: U32, regs: VcpuRegs) -> Unit ! VmmError
+	pub fun RunVcpu(var self, vmId: U32, vcpuId: U32) -> VcpuExit ! VmmError
+	pub fun CompleteMmioRead(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun CompleteIoIn(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun InjectIrq(var self, vmId: U32, irqLine: U32, level: Bool) -> Unit ! VmmError
+}
+```
+
+`VcpuExit` covers `MmioRead(U64, U8)`, `MmioWrite(U64, U8, U64)`, `IoIn(U16, U8)`, `IoOut(U16, U8, U64)`, `Hlt`, `Shutdown`, `IrqWindow`, and `Interrupted`.
+
+## Features
+
+- **`GuestMemory` (`vmm.mem`)**: Contiguous and sparse non-overlapping GPA regions, overflow-safe bounds-checked reads/writes, read-only enforcement, and 4 KiB page-granular dirty-page tracking (`TotalDirtyPages`, `ClearDirtyPages`) with zero OOB panics.
+- **VirtIO MMIO v2 + Split Virtqueues (`vmm.virtio`)**: Spec-compliant VirtIO 1.2 MMIO v2 register bank and split virtqueue descriptor/avail/used ring walker with strict cycle/chain-length (`MAX_DESC_CHAIN_LEN = 32`) DoS protection, driving `VirtioConsole`, `VirtioBlk[D]` (`IN`/`OUT`/`FLUSH`/`GET_ID` over `fs_bare.BlockDevice`), `VirtioNet[N]` (`virtio_net_hdr_v1` RX/TX over `net_bare.NetDevice`), and `VirtioRng`.
+- **ELF64 & Raw Kernel Loader (`vmm.boot`)**: Strict validation of ELF64 magic, class, endianness, `e_machine` (`x86_64`, `aarch64`, `riscv64`), program header bounds, `p_filesz <= p_memsz`, overflow checks, and automatic BSS zero-fill.
+- **End-to-End Offline `MockHypervisorBackend`**: Executes synthetic ELF64 guest payloads directly from mapped guest RAM to exercise VirtIO MMIO discovery, VirtIO-Blk persistence on `fs-bare`, VirtIO-Net frame exchange on `net-bare`, VirtIO-Console serial output, VirtIO-Rng entropy, and clean `Hlt`/`Shutdown` exits with zero host hypervisor privileges required.
+
+## Usage
+
+```toml
+[dependencies]
+vmm = { pkg = "lin-community/vmm", version = ">=0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+```
+
+```lin
+import fs_bare
+import net_bare
+import vmm
+import vmm.machine
+
+fun BootMicroVm(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice, elf: Slice[U8]) -> vmm.VmRunReport ! vmm.VmmError {
+	var hyp = vmm.MockHypervisorBackend.New()
+	let cfg = vmm.VmConfig.Default(vmm.Arch.Aarch64, 256u64 * 1024u64)
+	var vm = try machine.MicroVm[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp,
+		cfg,
+		vmm.DEFAULT_RAM_BASE,
+		disk,
+		nic,
+		42u64,
+	)
+	_ = try vm.LoadElf64Kernel(elf)
+	let rep = try vm.RunVcpu(0u32, 256u64)
+	try vm.Destroy()
+	.Ok(rep)
+}
+```
+
+## Benchmarks
+
+Measured with `lin bench --samples 3 --time 150ms .` on `aarch64-macos` (`lin 0.22.0-dev`):
+
+| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchVmmGuestMemRw4K` | `8.7 us` | `8.7 us` | `901.2 MB/s` | `0 B` | `0` |
+| `BenchVmmVirtioBlkRead512` | `47.9 us` | `47.9 us` | `10.2 MB/s` | `4.7 KB` | `6` |
+| `BenchVmmElf64Load` | `4.4 us` | `4.4 us` | `894.8 MB/s` | `0 B` | `0` |
+
+## Cross-Target Verification
+
+Passes `lin check --deny-warnings` (`0` warnings) across:
+- `native --include-tests`
+- `--target x86_64-linux`
+- `--target aarch64-linux`
+- `--target wasm32-wasi`
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

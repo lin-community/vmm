@@ -1,0 +1,105 @@
+# vmm
+
+[English](README.md) | 简体中文
+
+平台无关的纯 Lin 微型虚拟机（microVM）编排器，正式冻结 `HypervisorBackend` DIP 契约（供 `hvf`、`kvm` 与 `oci-runtime` 消费）。采用严格无环分层 DAG 源码布局，提供带脏页追踪的 `GuestMemory`、ELF64/裸内核引导加载器、VirtIO MMIO v2 设备族（`VirtioConsole`、`VirtioBlk`、`VirtioNet`、`VirtioRng`）以及完整离线 `MockHypervisorBackend`。要求 Lin `>=0.22.0`。
+
+## 分层无环 DAG 架构（零循环导入）
+
+```text
+Layer 4 (门面层):   vmm               (src/vmm.lin)
+                      │
+Layer 3 (整机编排): vmm.machine       (src/machine/microvm.lin)
+                      │
+Layer 2 (设备层):   vmm.virtio ───────┐  (src/virtio/{mmio,console,blk,net,rng,bus}.lin)
+        (引导层):   vmm.boot ─────────┤  (src/boot/elf.lin)
+                      │               │
+Layer 1 (内存层):   vmm.mem ──────────┘  (src/mem/guest_mem.lin)
+                      │
+Layer 0 (叶子层):   vmm.backend          (src/backend/{error,hypervisor}.lin)
+```
+
+- **零重复实现**：`VirtioBlk[D]` 直接复用 `lin-community/fs-bare` 的 `BlockDevice` DIP 契约；`VirtioNet[N]` 直接复用 `lin-community/net-bare` 的 `NetDevice` DIP 契约。
+
+## 冻结的 `HypervisorBackend` DIP 契约（`vmm.backend`）
+
+```lin
+pub trait HypervisorBackend {
+	pub fun Capabilities(self) -> BackendCapabilities
+	pub fun CreateVm(var self, config: VmConfig) -> U32 ! VmmError
+	pub fun DestroyVm(var self, vmId: U32) -> Unit ! VmmError
+	pub fun MapMemory(var self, vmId: U32, mapping: GuestMemMapping, hostBacking: List[U8]) -> Unit ! VmmError
+	pub fun UnmapMemory(var self, vmId: U32, slotId: U32) -> Unit ! VmmError
+	pub fun CreateVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError
+	pub fun GetRegs(self, vmId: U32, vcpuId: U32) -> VcpuRegs ! VmmError
+	pub fun SetRegs(var self, vmId: U32, vcpuId: U32, regs: VcpuRegs) -> Unit ! VmmError
+	pub fun RunVcpu(var self, vmId: U32, vcpuId: U32) -> VcpuExit ! VmmError
+	pub fun CompleteMmioRead(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun CompleteIoIn(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun InjectIrq(var self, vmId: U32, irqLine: U32, level: Bool) -> Unit ! VmmError
+}
+```
+
+`VcpuExit` 完整覆盖 `MmioRead(U64, U8)`、`MmioWrite(U64, U8, U64)`、`IoIn(U16, U8)`、`IoOut(U16, U8, U64)`、`Hlt`、`Shutdown`、`IrqWindow` 与 `Interrupted`。
+
+## 核心特性
+
+- **`GuestMemory`（`vmm.mem`）**：支持连续与稀疏无重叠 GPA 内存区域、防溢出越界检查读写、只读保护以及 4 KiB 页粒度脏页追踪（`TotalDirtyPages`、`ClearDirtyPages`），杜绝越界 panic。
+- **VirtIO MMIO v2 与 Split Virtqueue（`vmm.virtio`）**：遵循 OASIS VirtIO 1.2 规范的 MMIO v2 寄存器与 Split Virtqueue 描述符/Avail/Used 环遍历，内置最大链长防死循环保护（`MAX_DESC_CHAIN_LEN = 32`），实现 `VirtioConsole`、`VirtioBlk[D]`（`IN`/`OUT`/`FLUSH`/`GET_ID` 直连 `fs_bare.BlockDevice`）、`VirtioNet[N]`（`virtio_net_hdr_v1` 收发直连 `net_bare.NetDevice`）及 `VirtioRng`。
+- **ELF64 与裸内核加载器（`vmm.boot`）**：严格校验 ELF64 魔数、位宽、端序、`e_machine`（`x86_64`/`aarch64`/`riscv64`）、Program Header 边界、`p_filesz <= p_memsz`、整数溢出防护与自动 BSS 清零。
+- **端到端离线 `MockHypervisorBackend`**：直接从已映射的客户机 RAM 中执行合成 ELF64 客户机指令流，无需宿主机虚拟化权限即可完整验证 VirtIO MMIO 探测、基于 `fs-bare` 的块读写刷盘、基于 `net-bare` 的以太网帧双向收发、串口输出、随机数生成及 `Hlt`/`Shutdown` 优雅退出。
+
+## 使用示例
+
+```toml
+[dependencies]
+vmm = { pkg = "lin-community/vmm", version = ">=0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+```
+
+```lin
+import fs_bare
+import net_bare
+import vmm
+import vmm.machine
+
+fun BootMicroVm(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice, elf: Slice[U8]) -> vmm.VmRunReport ! vmm.VmmError {
+	var hyp = vmm.MockHypervisorBackend.New()
+	let cfg = vmm.VmConfig.Default(vmm.Arch.Aarch64, 256u64 * 1024u64)
+	var vm = try machine.MicroVm[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp,
+		cfg,
+		vmm.DEFAULT_RAM_BASE,
+		disk,
+		nic,
+		42u64,
+	)
+	_ = try vm.LoadElf64Kernel(elf)
+	let rep = try vm.RunVcpu(0u32, 256u64)
+	try vm.Destroy()
+	.Ok(rep)
+}
+```
+
+## 基准测试
+
+在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 3 --time 150ms .` 实测结果：
+
+| Benchmark | 中位数 | 均值 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchVmmGuestMemRw4K` | `8.7 us` | `8.7 us` | `901.2 MB/s` | `0 B` | `0` |
+| `BenchVmmVirtioBlkRead512` | `47.9 us` | `47.9 us` | `10.2 MB/s` | `4.7 KB` | `6` |
+| `BenchVmmElf64Load` | `4.4 us` | `4.4 us` | `894.8 MB/s` | `0 B` | `0` |
+
+## 跨目标验证
+
+以下 4 个目标均以 `0` 警告通过 `lin check --deny-warnings`：
+- `native --include-tests`
+- `--target x86_64-linux`
+- `--target aarch64-linux`
+- `--target wasm32-wasi`
+
+## 许可证
+
+采用 Apache License 2.0 许可协议，详见 [LICENSE](LICENSE)。

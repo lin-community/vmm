@@ -1,0 +1,224 @@
+//! MicroVM lifecycle orchestrator (`MicroVm`) uniting `HypervisorBackend`, `GuestMemory`,
+//! `boot` ELF64/raw loader, and VirtIO MMIO v2 device bus (`Console`, `Blk`, `Net`, `Rng`).
+
+import fs_bare
+import net_bare
+import vmm.backend
+import vmm.boot
+import vmm.mem
+import vmm.virtio
+
+/// Default guest RAM start physical address (`0x1000_0000`, 256 MiB).
+pub const DEFAULT_RAM_BASE: U64 = 0x1000_0000u64
+
+/// Reason why `MicroVm.Run` stopped executing the vCPU loop.
+pub enum RunStopReason {
+	Halted
+	Shutdown
+	StepLimit
+}
+
+def RunStopReason: Eq, ToString {
+	pub fun Eq(self, other: RunStopReason) -> Bool {
+		match self {
+			.Halted => match other {
+				.Halted => true
+				_ => false
+			}
+			.Shutdown => match other {
+				.Shutdown => true
+				_ => false
+			}
+			.StepLimit => match other {
+				.StepLimit => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Halted => "halted"
+			.Shutdown => "shutdown"
+			.StepLimit => "step_limit"
+		}
+	}
+}
+
+/// Telemetry counters recorded during a `MicroVm` run.
+pub struct VmRunReport {
+	pub stopReason: RunStopReason
+	pub exitsHandled: U64
+	pub mmioReads: U64
+	pub mmioWrites: U64
+	pub ioIns: U64
+	pub ioOuts: U64
+	pub irqsInjected: U64
+	pub irqWindows: U64
+	pub interrupts: U64
+}
+
+/// Platform-agnostic MicroVM orchestrator parameterized over any `HypervisorBackend`,
+/// `fs_bare.BlockDevice`, and `net_bare.NetDevice`.
+pub struct MicroVm[B, D, N] {
+	pub backend: B
+	pub vmId: U32
+	pub config: backend.VmConfig
+	pub memory: mem.GuestMemory
+	pub bus: virtio.MmioBus[D, N]
+	pub loadedKernel: Option[boot.LoadedKernel]
+	pub vcpuCount: U32
+	pub destroyed: Bool
+	pub ioPortLastOutPort: U16
+	pub ioPortLastOutVal: U64
+}
+
+def[B, D, N] MicroVm[B, D, N] where B: backend.HypervisorBackend, D: fs_bare.BlockDevice, N: net_bare.NetDevice {
+	/// Creates a `MicroVm` with a single contiguous RAM region at `ramBase`, maps it into
+	/// `hypervisor`, creates vCPUs `0..config.vcpuCount`, and attaches the VirtIO MMIO v2 bus.
+	pub fun New(
+		var hypervisor: B,
+		config: backend.VmConfig,
+		ramBase: U64,
+		blockDev: D,
+		netDev: N,
+		rngSeed: U64,
+	) -> MicroVm[B, D, N] ! backend.VmmError {
+		let guestMem = try mem.GuestMemory.Contiguous(ramBase, config.memoryBytes)
+		let vmId = try hypervisor.CreateVm(config)
+		try guestMem.MapAllInto(var hypervisor, vmId)
+		var cpu: U32 = 0u32
+		for cpu as I32 < config.vcpuCount {
+			try hypervisor.CreateVcpu(vmId, cpu)
+			cpu += 1u32
+		}
+		.Ok(MicroVm[B, D, N]{
+			backend: hypervisor
+			vmId: vmId
+			config: config
+			memory: guestMem
+			bus: virtio.MmioBus[D, N].New(blockDev, netDev, rngSeed)
+			loadedKernel: .None
+			vcpuCount: config.vcpuCount as U32
+			destroyed: false
+			ioPortLastOutPort: 0u16
+			ioPortLastOutVal: 0u64
+		})
+	}
+
+	/// Loads an ELF64 kernel image into `GuestMemory` and initializes vCPU 0's `pc` to `entryPoint`.
+	pub fun LoadElf64Kernel(var self, image: Slice[U8]) -> boot.LoadedKernel ! backend.VmmError {
+		if self.destroyed {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.machine: cannot load kernel into destroyed VM"))
+		}
+		let loaded = try boot.LoadElf64(image, var self.memory)
+		var regs = try self.backend.GetRegs(self.vmId, 0u32)
+		regs.pc = loaded.entryPoint
+		try self.backend.SetRegs(self.vmId, 0u32, regs)
+		self.loadedKernel = .Some(loaded)
+		.Ok(loaded)
+	}
+
+	/// Loads a flat raw binary kernel at `loadGpa` and initializes vCPU 0's `pc` to `loadGpa`.
+	pub fun LoadRawKernel(var self, image: Slice[U8], loadGpa: U64) -> boot.LoadedKernel ! backend.VmmError {
+		if self.destroyed {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.machine: cannot load kernel into destroyed VM"))
+		}
+		let loaded = try boot.LoadRawKernel(image, loadGpa, self.config.arch, var self.memory)
+		var regs = try self.backend.GetRegs(self.vmId, 0u32)
+		regs.pc = loaded.entryPoint
+		try self.backend.SetRegs(self.vmId, 0u32, regs)
+		self.loadedKernel = .Some(loaded)
+		.Ok(loaded)
+	}
+
+	/// Polls VirtIO-Net RX queue to deliver any pending peer frames into guest RAM and injects
+	/// `NET_IRQ` if at least one frame was delivered.
+	pub fun PollNetRx(var self) -> I64 ! backend.VmmError {
+		let delivered = try self.bus.net.PollRx(var self.memory)
+		if delivered > 0 {
+			try self.backend.InjectIrq(self.vmId, virtio.NET_IRQ, true)
+		}
+		.Ok(delivered)
+	}
+
+	/// Runs vCPU `vcpuId` for up to `maxExits` VM exits, dispatching VirtIO MMIO reads/writes,
+	/// IRQ injections, legacy I/O ports, and stopping cleanly on `Hlt`, `Shutdown`, or `maxExits`.
+	pub fun RunVcpu(var self, vcpuId: U32, maxExits: U64) -> VmRunReport ! backend.VmmError {
+		if self.destroyed {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.machine: cannot run destroyed VM"))
+		}
+		var rep = VmRunReport{
+			stopReason: .StepLimit
+			exitsHandled: 0u64
+			mmioReads: 0u64
+			mmioWrites: 0u64
+			ioIns: 0u64
+			ioOuts: 0u64
+			irqsInjected: 0u64
+			irqWindows: 0u64
+			interrupts: 0u64
+		}
+		var step: U64 = 0u64
+		for step < maxExits {
+			let exitReason = try self.backend.RunVcpu(self.vmId, vcpuId)
+			rep.exitsHandled += 1u64
+			step += 1u64
+			match exitReason {
+				.MmioRead(addr, accessSize) => {
+					let val = self.bus.HandleRead(addr, accessSize)
+					try self.backend.CompleteMmioRead(self.vmId, vcpuId, val)
+					rep.mmioReads += 1u64
+				}
+				.MmioWrite(addr, accessSize, value) => {
+					let irqOpt = try self.bus.HandleWrite(addr, accessSize, value, var self.memory)
+					rep.mmioWrites += 1u64
+					match irqOpt {
+						.Some(irqLine) => {
+							try self.backend.InjectIrq(self.vmId, irqLine, true)
+							rep.irqsInjected += 1u64
+						}
+						.None => {}
+					}
+				}
+				.IoIn(port, accessSize) => {
+					_ = port
+					_ = accessSize
+					try self.backend.CompleteIoIn(self.vmId, vcpuId, 0u64)
+					rep.ioIns += 1u64
+				}
+				.IoOut(port, accessSize, value) => {
+					_ = accessSize
+					self.ioPortLastOutPort = port
+					self.ioPortLastOutVal = value
+					rep.ioOuts += 1u64
+				}
+				.IrqWindow => {
+					rep.irqWindows += 1u64
+				}
+				.Interrupted => {
+					rep.interrupts += 1u64
+				}
+				.Hlt => {
+					rep.stopReason = .Halted
+					return .Ok(rep)
+				}
+				.Shutdown => {
+					rep.stopReason = .Shutdown
+					return .Ok(rep)
+				}
+			}
+		}
+		.Ok(rep)
+	}
+
+	/// Releases VM resources through `HypervisorBackend.DestroyVm`.
+	pub fun Destroy(var self) -> Unit ! backend.VmmError {
+		if self.destroyed {
+			return .Ok(.())
+		}
+		try self.backend.DestroyVm(self.vmId)
+		self.destroyed = true
+		.Ok(.())
+	}
+}

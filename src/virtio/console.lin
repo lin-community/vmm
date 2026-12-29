@@ -1,0 +1,178 @@
+//! VirtIO-Console MMIO v2 device (Device ID 3) with bounded host/guest RX & TX serial rings.
+
+import vmm.backend
+import vmm.mem
+
+/// Maximum buffered serial bytes retained in the console host output or input rings.
+pub const CONSOLE_RING_CAP: I64 = 16384
+
+/// VirtIO-Console device implementing Queue 0 (RX host->guest) and Queue 1 (TX guest->host).
+pub struct VirtioConsole {
+	pub transport: MmioTransport
+	rxFromHost: List[U8]
+	txToHost: List[U8]
+	cols: U16
+	rows: U16
+}
+
+def VirtioConsole {
+	/// Creates a VirtIO-Console MMIO v2 device with default `80x25` geometry.
+	pub fun New() -> VirtioConsole {
+		VirtioConsole{
+			transport: MmioTransport.New(VIRTIO_DEV_CONSOLE, 1u64, 2)
+			rxFromHost: []
+			txToHost: []
+			cols: 80u16
+			rows: 25u16
+		}
+	}
+
+	/// Enqueues host input bytes to be delivered to the guest via Queue 0 (RX).
+	pub fun PushHostInput(var self, data: Slice[U8]) -> I64 {
+		let avail = CONSOLE_RING_CAP - self.rxFromHost.Len()
+		let n = if data.Len() < avail {
+			data.Len()
+		} else {
+			avail
+		}
+		if n > 0 {
+			self.rxFromHost.AppendSlice(data[0..n])
+		}
+		n
+	}
+
+	/// Drains all guest-transmitted serial output bytes accumulated from Queue 1 (TX).
+	pub fun TakeGuestOutput(var self) -> List[U8] {
+		let out = self.txToHost
+		self.txToHost = []
+		out
+	}
+
+	/// Returns total unread guest output bytes currently buffered.
+	pub fun GuestOutputLen(self) -> I64 {
+		self.txToHost.Len()
+	}
+
+	/// Returns true if the device has an unacknowledged VirtIO interrupt.
+	pub fun HasPendingIrq(self) -> Bool {
+		self.transport.HasPendingIrq()
+	}
+
+	/// Handles an MMIO register read at `offset` within this device's MMIO window.
+	pub fun ReadMmio(self, offset: U64) -> U32 {
+		if offset < REG_CONFIG_BASE {
+			return self.transport.ReadCommonReg(offset)
+		}
+		let cfgOff = offset - REG_CONFIG_BASE
+		if cfgOff == 0u64 {
+			return (self.cols as U32) | ((self.rows as U32) << 16u32)
+		}
+		0u32
+	}
+
+	/// Handles an MMIO register write at `offset`; processes RX/TX virtqueues on `QUEUE_NOTIFY`.
+	pub fun WriteMmio(var self, offset: U64, val: U32, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		if offset >= REG_CONFIG_BASE {
+			return .Ok(.())
+		}
+		match self.transport.WriteCommonReg(offset, val) {
+			.Some(qIdx) => {
+				if qIdx == 0u32 {
+					try self.ProcessRx(var guestMem)
+				} else if qIdx == 1u32 {
+					try self.ProcessTx(var guestMem)
+				}
+			}
+			.None => {}
+		}
+		.Ok(.())
+	}
+
+	/// Drains Queue 1 (TX) guest buffers into `txToHost`.
+	pub fun ProcessTx(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		var q = self.transport.queues[1]
+		var processed = false
+		for true {
+			let nextOpt = try q.PopAvailChain(guestMem)
+			match nextOpt {
+				.None => break
+				.Some(chain) => {
+					var i: I64 = 0
+					for i < chain.descs.Len() {
+						let d = chain.descs[i]
+						if !d.IsWriteOnly() && d.len > 0u32 {
+							let n = d.len as I64
+							let tmp = List[U8].WithCapacity(n)
+							var j: I64 = 0
+							for j < n {
+								tmp.Push(0u8)
+								j += 1
+							}
+							try guestMem.ReadBytes(d.addr, tmp.AsSlice())
+							let room = CONSOLE_RING_CAP - self.txToHost.Len()
+							let take = if n < room { n } else { room }
+							if take > 0 {
+								self.txToHost.AppendSlice(tmp.AsSlice()[0..take])
+							}
+						}
+						i += 1
+					}
+					try q.PushUsed(var guestMem, chain.headIdx, 0u32)
+					processed = true
+				}
+			}
+		}
+		self.transport.queues[1] = q
+		if processed {
+			self.transport.RaiseUsedIrq()
+		}
+		.Ok(.())
+	}
+
+	/// Delivers pending `rxFromHost` bytes into writable Queue 0 (RX) guest descriptors.
+	pub fun ProcessRx(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		if self.rxFromHost.Len() == 0 {
+			return .Ok(.())
+		}
+		var q = self.transport.queues[0]
+		var processed = false
+		for self.rxFromHost.Len() > 0 {
+			let nextOpt = try q.PopAvailChain(guestMem)
+			match nextOpt {
+				.None => break
+				.Some(chain) => {
+					var writtenTotal: U32 = 0u32
+					var i: I64 = 0
+					for i < chain.descs.Len() && self.rxFromHost.Len() > 0 {
+						let d = chain.descs[i]
+						if d.IsWriteOnly() && d.len > 0u32 {
+							let cap = d.len as I64
+							let take = if self.rxFromHost.Len() < cap {
+								self.rxFromHost.Len()
+							} else {
+								cap
+							}
+							try guestMem.WriteBytes(d.addr, self.rxFromHost.AsSlice()[0..take])
+							// Shift remaining host RX bytes.
+							let remLen = self.rxFromHost.Len() - take
+							let rem = List[U8].WithCapacity(remLen)
+							if remLen > 0 {
+								rem.AppendSlice(self.rxFromHost.AsSlice()[take..self.rxFromHost.Len()])
+							}
+							self.rxFromHost = rem
+							writtenTotal += take as U32
+						}
+						i += 1
+					}
+					try q.PushUsed(var guestMem, chain.headIdx, writtenTotal)
+					processed = true
+				}
+			}
+		}
+		self.transport.queues[0] = q
+		if processed {
+			self.transport.RaiseUsedIrq()
+		}
+		.Ok(.())
+	}
+}

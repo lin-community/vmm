@@ -1,0 +1,234 @@
+//! ELF64 and raw-kernel image loader validating ELF headers, program headers, overflow-safe
+//! file/memory bounds, and loading `PT_LOAD` segments with BSS zero-fill into `GuestMemory`.
+
+import vmm.backend
+import vmm.mem
+
+/// ELF64 header size in bytes.
+pub const ELF64_EHDR_SIZE: I64 = 64
+
+/// Standard ELF64 program header entry size in bytes.
+pub const ELF64_PHDR_SIZE: I64 = 56
+
+/// Maximum program header entries accepted (DoS guard).
+pub const ELF64_MAX_PHNUM: I64 = 64
+
+pub const ELF_CLASS_64: U8 = 2u8
+pub const ELF_DATA_LSB: U8 = 1u8
+pub const ELF_PT_LOAD: U32 = 1u32
+
+pub const ELF_EM_X86_64: U16 = 62u16
+pub const ELF_EM_AARCH64: U16 = 183u16
+pub const ELF_EM_RISCV: U16 = 243u16
+
+/// Metadata describing a successfully validated and loaded kernel image.
+pub struct LoadedKernel {
+	pub entryPoint: U64
+	pub loadMinGpa: U64
+	pub loadMaxGpa: U64
+	pub segmentsLoaded: I64
+	pub totalBytesLoaded: U64
+	pub arch: backend.Arch
+}
+
+/// Validates an ELF64 little-endian executable image and loads all `PT_LOAD` segments into `guestMem`.
+/// Rejects malformed magic/class/endianness, unknown `e_machine`, out-of-bounds PHDRs,
+/// `p_filesz > p_memsz`, integer overflows, and segments falling outside mapped guest RAM.
+pub fun LoadElf64(image: Slice[U8], var guestMem: mem.GuestMemory) -> LoadedKernel ! backend.VmmError {
+	let imgLen = image.Len()
+	if imgLen < ELF64_EHDR_SIZE {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: ELF64 image shorter than 64-byte header"))
+	}
+	// Check ELF magic: 0x7F 'E' 'L' 'F'.
+	if image[0] != 0x7Fu8 || image[1] != 0x45u8 || image[2] != 0x4Cu8 || image[3] != 0x46u8 {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: invalid ELF magic"))
+	}
+	if image[4] != ELF_CLASS_64 {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: only ELF64 (EI_CLASS=2) is supported"))
+	}
+	if image[5] != ELF_DATA_LSB {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: only little-endian ELF (EI_DATA=1) is supported"))
+	}
+	if image[6] != 1u8 {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: unsupported ELF ident version"))
+	}
+
+	let eMachine = backend.ReadU16Le(image, 18)
+	let arch = if eMachine == ELF_EM_X86_64 {
+		backend.Arch.X86_64
+	} else if eMachine == ELF_EM_AARCH64 {
+		backend.Arch.Aarch64
+	} else if eMachine == ELF_EM_RISCV {
+		backend.Arch.Riscv64
+	} else {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: unsupported ELF e_machine architecture"))
+	}
+
+	let eEntry = backend.ReadU64Le(image, 24)
+	let ePhoff = backend.ReadU64Le(image, 32)
+	let ePhentsize = backend.ReadU16Le(image, 54) as I64
+	let ePhnum = backend.ReadU16Le(image, 56) as I64
+
+	if ePhnum <= 0 || ePhnum > ELF64_MAX_PHNUM {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: invalid ELF64 program header count"))
+	}
+	if ePhentsize < ELF64_PHDR_SIZE {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: ELF64 e_phentsize smaller than 56 bytes"))
+	}
+	let phTableBytes = ePhentsize as U64 * ePhnum as U64
+	if !backend.RangeWithinU64(imgLen as U64, ePhoff, phTableBytes) {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: ELF64 program header table out of file bounds"))
+	}
+
+	var segmentsLoaded: I64 = 0
+	var totalBytesLoaded: U64 = 0u64
+	var minGpa: U64 = 0u64
+	var maxGpa: U64 = 0u64
+	var haveBounds = false
+
+	var i: I64 = 0
+	for i < ePhnum {
+		let phOff = ePhoff as I64 + i * ePhentsize
+		let pType = backend.ReadU32Le(image, phOff)
+		if pType != ELF_PT_LOAD {
+			i += 1
+			continue
+		}
+		let pOffset = backend.ReadU64Le(image, phOff + 8)
+		let pVaddr = backend.ReadU64Le(image, phOff + 16)
+		let pPaddr = backend.ReadU64Le(image, phOff + 24)
+		let pFilesz = backend.ReadU64Le(image, phOff + 32)
+		let pMemsz = backend.ReadU64Le(image, phOff + 40)
+
+		if pFilesz > pMemsz {
+			return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: PT_LOAD p_filesz exceeds p_memsz"))
+		}
+		if !backend.RangeWithinU64(imgLen as U64, pOffset, pFilesz) {
+			return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: PT_LOAD segment out of file bounds"))
+		}
+		let loadGpa = if pPaddr != 0u64 { pPaddr } else { pVaddr }
+		if pMemsz > 0u64 {
+			if 0xFFFF_FFFF_FFFF_FFFFu64 - loadGpa < pMemsz - 1u64 {
+				return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: PT_LOAD GPA range overflows U64"))
+			}
+			if pFilesz > 0u64 {
+				let start = pOffset as I64
+				let end = start + pFilesz as I64
+				try guestMem.WriteBytes(loadGpa, image[start..end])
+			}
+			let bssLen = pMemsz - pFilesz
+			if bssLen > 0u64 {
+				try guestMem.ZeroFill(loadGpa + pFilesz, bssLen)
+			}
+			let segEnd = loadGpa + pMemsz
+			if !haveBounds || loadGpa < minGpa {
+				minGpa = loadGpa
+			}
+			if !haveBounds || segEnd > maxGpa {
+				maxGpa = segEnd
+			}
+			haveBounds = true
+			totalBytesLoaded += pMemsz
+		}
+		segmentsLoaded += 1
+		i += 1
+	}
+
+	if segmentsLoaded == 0 {
+		return .Err(backend.NewVmmError(.InvalidElf, "vmm.boot: ELF64 image contains no PT_LOAD segments"))
+	}
+
+	.Ok(LoadedKernel{
+		entryPoint: eEntry
+		loadMinGpa: minGpa
+		loadMaxGpa: maxGpa
+		segmentsLoaded: segmentsLoaded
+		totalBytesLoaded: totalBytesLoaded
+		arch: arch
+	})
+}
+
+/// Loads a flat raw binary kernel image directly at `loadGpa` with entry point `loadGpa`.
+pub fun LoadRawKernel(
+	image: Slice[U8],
+	loadGpa: U64,
+	arch: backend.Arch,
+	var guestMem: mem.GuestMemory,
+) -> LoadedKernel ! backend.VmmError {
+	let n = image.Len()
+	if n <= 0 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: raw kernel image is empty"))
+	}
+	try guestMem.WriteBytes(loadGpa, image)
+	let sz = n as U64
+	.Ok(LoadedKernel{
+		entryPoint: loadGpa
+		loadMinGpa: loadGpa
+		loadMaxGpa: loadGpa + sz
+		segmentsLoaded: 1
+		totalBytesLoaded: sz
+		arch: arch
+	})
+}
+
+/// Constructs a valid minimal little-endian ELF64 image with a single `PT_LOAD` segment
+/// containing `code` loaded at `loadGpa` with total memory size `loadMemSize` (`>= code.Len()`,
+/// trailing bytes zeroed as BSS) and entry point `entryPoint`.
+pub fun BuildMinimalElf64(
+	arch: backend.Arch,
+	entryPoint: U64,
+	loadGpa: U64,
+	code: Slice[U8],
+	loadMemSize: U64,
+) -> List[U8] {
+	let headerTotal = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE
+	let fileSz = code.Len() as U64
+	let memSz = if loadMemSize < fileSz {
+		fileSz
+	} else {
+		loadMemSize
+	}
+	let totalLen = headerTotal + code.Len()
+	let out = List[U8].WithCapacity(totalLen)
+	var i: I64 = 0
+	for i < headerTotal {
+		out.Push(0u8)
+		i += 1
+	}
+	let hdr = out.AsSlice()
+	// ELF magic + 64-bit + little-endian + version 1
+	hdr[0] = 0x7Fu8
+	hdr[1] = 0x45u8
+	hdr[2] = 0x4Cu8
+	hdr[3] = 0x46u8
+	hdr[4] = ELF_CLASS_64
+	hdr[5] = ELF_DATA_LSB
+	hdr[6] = 1u8
+	let eMachine = match arch {
+		.X86_64 => ELF_EM_X86_64
+		.Aarch64 => ELF_EM_AARCH64
+		.Riscv64 => ELF_EM_RISCV
+	}
+	backend.WriteU16Le(hdr, 16, 2u16) // ET_EXEC
+	backend.WriteU16Le(hdr, 18, eMachine)
+	backend.WriteU32Le(hdr, 20, 1u32) // EV_CURRENT
+	backend.WriteU64Le(hdr, 24, entryPoint)
+	backend.WriteU64Le(hdr, 32, ELF64_EHDR_SIZE as U64) // e_phoff
+	backend.WriteU16Le(hdr, 52, ELF64_EHDR_SIZE as U16) // e_ehsize
+	backend.WriteU16Le(hdr, 54, ELF64_PHDR_SIZE as U16) // e_phentsize
+	backend.WriteU16Le(hdr, 56, 1u16) // e_phnum
+
+	// Single PT_LOAD program header at offset 64.
+	let ph = ELF64_EHDR_SIZE
+	backend.WriteU32Le(hdr, ph + 0, ELF_PT_LOAD)
+	backend.WriteU32Le(hdr, ph + 4, 7u32) // PF_R | PF_W | PF_X
+	backend.WriteU64Le(hdr, ph + 8, headerTotal as U64) // p_offset
+	backend.WriteU64Le(hdr, ph + 16, loadGpa) // p_vaddr
+	backend.WriteU64Le(hdr, ph + 24, loadGpa) // p_paddr
+	backend.WriteU64Le(hdr, ph + 32, fileSz) // p_filesz
+	backend.WriteU64Le(hdr, ph + 40, memSz) // p_memsz
+	backend.WriteU64Le(hdr, ph + 48, 4096u64) // p_align
+
+	out.AppendSlice(code)
+	out
+}

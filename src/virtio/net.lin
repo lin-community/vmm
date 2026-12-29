@@ -1,0 +1,193 @@
+//! VirtIO-Net MMIO v2 device (Device ID 1) directly reusing Stage A `net_bare.NetDevice` DIP!
+//! Implements VirtIO 1.2 12-byte `virtio_net_hdr_v1` framing, MAC/MTU config space,
+//! RX Queue 0 (`NetDevice.RecvFrame` -> guest), and TX Queue 1 (guest -> `NetDevice.SendFrame`).
+
+import net_bare
+import vmm.backend
+import vmm.mem
+
+/// Standard VirtIO 1.2 `virtio_net_hdr_v1` header size in bytes.
+pub const VIRTIO_NET_HDR_SIZE: I64 = 12
+
+/// Maximum raw Ethernet frame size handled by VirtIO-Net.
+pub const VIRTIO_NET_MAX_FRAME: I64 = 1600
+
+/// VirtIO-Net feature bits: MAC (bit 5), STATUS (bit 16), MTU (bit 3).
+pub const VIRTIO_NET_F_MTU: U64 = 1u64 << 3u64
+pub const VIRTIO_NET_F_MAC: U64 = 1u64 << 5u64
+pub const VIRTIO_NET_F_STATUS: U64 = 1u64 << 16u64
+
+/// Link-up status bit in VirtIO-Net config space.
+pub const VIRTIO_NET_S_LINK_UP: U16 = 1u16
+
+/// VirtIO-Net MMIO v2 network device backed directly by any `net_bare.NetDevice`.
+pub struct VirtioNet[N] {
+	pub transport: MmioTransport
+	pub device: N
+	pub rxFramesDelivered: U64
+	pub txFramesSent: U64
+	pub txFramesDropped: U64
+}
+
+def[N] VirtioNet[N] where N: net_bare.NetDevice {
+	/// Wraps any `net_bare.NetDevice` as a VirtIO-Net MMIO v2 device.
+	pub fun New(device: N) -> VirtioNet[N] {
+		let feats = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU
+		VirtioNet[N]{
+			transport: MmioTransport.New(VIRTIO_DEV_NET, feats, 2)
+			device: device
+			rxFramesDelivered: 0u64
+			txFramesSent: 0u64
+			txFramesDropped: 0u64
+		}
+	}
+
+	/// Returns true when an unacknowledged VirtIO interrupt is pending.
+	pub fun HasPendingIrq(self) -> Bool {
+		self.transport.HasPendingIrq()
+	}
+
+	/// Reads a VirtIO-Net MMIO register (`0x100..0x105` MAC, `0x106..0x107` status, `0x10A..0x10B` MTU).
+	pub fun ReadMmio(self, offset: U64) -> U32 {
+		if offset < REG_CONFIG_BASE {
+			return self.transport.ReadCommonReg(offset)
+		}
+		let cfgOff = offset - REG_CONFIG_BASE
+		let mac = self.device.MacAddr()
+		if cfgOff == 0u64 {
+			return (mac[0] as U32) | ((mac[1] as U32) << 8u32) | ((mac[2] as U32) << 16u32) | ((mac[3] as U32) << 24u32)
+		}
+		if cfgOff == 4u64 {
+			return (mac[4] as U32) | ((mac[5] as U32) << 8u32) | ((VIRTIO_NET_S_LINK_UP as U32) << 16u32)
+		}
+		if cfgOff == 8u64 {
+			let mtu = self.device.Mtu() as U32
+			return (mtu & 0xFFFFu32) << 16u32
+		}
+		0u32
+	}
+
+	/// Writes a VirtIO-Net MMIO register and processes Queue 0 (RX) or Queue 1 (TX) on `QUEUE_NOTIFY`.
+	pub fun WriteMmio(var self, offset: U64, val: U32, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		if offset >= REG_CONFIG_BASE {
+			return .Ok(.())
+		}
+		match self.transport.WriteCommonReg(offset, val) {
+			.Some(qIdx) => {
+				if qIdx == 0u32 {
+					_ = try self.PollRx(var guestMem)
+				} else if qIdx == 1u32 {
+					try self.ProcessTx(var guestMem)
+				}
+			}
+			.None => {}
+		}
+		.Ok(.())
+	}
+
+	/// Drains pending frames from `NetDevice.RecvFrame` into available writable RX Queue 0 buffers.
+	/// Returns number of frames delivered into guest RAM.
+	pub fun PollRx(var self, var guestMem: mem.GuestMemory) -> I64 ! backend.VmmError {
+		var q = self.transport.queues[0]
+		if !q.IsConfigured() {
+			return .Ok(0)
+		}
+		var delivered: I64 = 0
+		let frameBuf: Array[U8, 1600] = Array.Zero()
+		let hdrBuf: Array[U8, 12] = Array.Zero()
+		for true {
+			// Peek whether guest has an available RX buffer before pulling from NetDevice.
+			let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+			if availIdx == q.nextAvail {
+				break
+			}
+			let frameLen = self.device.RecvFrame(frameBuf.AsSlice())
+			if frameLen <= 0 {
+				break
+			}
+			let nextOpt = try q.PopAvailChain(guestMem)
+			match nextOpt {
+				.None => break
+				.Some(chain) => {
+					// Assemble 12-byte virtio_net_hdr_v1 + raw L2 Ethernet frame.
+					let totalLen = VIRTIO_NET_HDR_SIZE + frameLen
+					let combined = List[U8].WithCapacity(totalLen)
+					combined.AppendSlice(hdrBuf.AsSlice())
+					combined.AppendSlice(frameBuf.AsSlice()[0..frameLen])
+
+					var written: I64 = 0
+					var i: I64 = 0
+					for i < chain.descs.Len() && written < totalLen {
+						let d = chain.descs[i]
+						if d.IsWriteOnly() && d.len > 0u32 {
+							let cap = d.len as I64
+							let rem = totalLen - written
+							let take = if cap < rem { cap } else { rem }
+							try guestMem.WriteBytes(d.addr, combined.AsSlice()[written..written + take])
+							written += take
+						}
+						i += 1
+					}
+					try q.PushUsed(var guestMem, chain.headIdx, written as U32)
+					self.rxFramesDelivered += 1u64
+					delivered += 1
+				}
+			}
+		}
+		self.transport.queues[0] = q
+		if delivered > 0 {
+			self.transport.RaiseUsedIrq()
+		}
+		.Ok(delivered)
+	}
+
+	/// Drains TX Queue 1 descriptor chains, strips the 12-byte `virtio_net_hdr_v1`, and forwards
+	/// raw Ethernet frames to `NetDevice.SendFrame`.
+	pub fun ProcessTx(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
+		var q = self.transport.queues[1]
+		var processed = false
+		for true {
+			let nextOpt = try q.PopAvailChain(guestMem)
+			match nextOpt {
+				.None => break
+				.Some(chain) => {
+					let packet: List[U8] = []
+					var i: I64 = 0
+					for i < chain.descs.Len() {
+						let d = chain.descs[i]
+						if !d.IsWriteOnly() && d.len > 0u32 {
+							let n = d.len as I64
+							if packet.Len() + n > VIRTIO_NET_HDR_SIZE + VIRTIO_NET_MAX_FRAME {
+								return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: net TX frame exceeds max length"))
+							}
+							let tmp = List[U8].WithCapacity(n)
+							var k: I64 = 0
+							for k < n {
+								tmp.Push(0u8)
+								k += 1
+							}
+							try guestMem.ReadBytes(d.addr, tmp.AsSlice())
+							packet.AppendSlice(tmp.AsSlice())
+						}
+						i += 1
+					}
+					if packet.Len() > VIRTIO_NET_HDR_SIZE {
+						let frame = packet.AsSlice()[VIRTIO_NET_HDR_SIZE..packet.Len()]
+						if self.device.SendFrame(frame) {
+							self.txFramesSent += 1u64
+						} else {
+							self.txFramesDropped += 1u64
+						}
+					}
+					try q.PushUsed(var guestMem, chain.headIdx, 0u32)
+					processed = true
+				}
+			}
+		}
+		self.transport.queues[1] = q
+		if processed {
+			self.transport.RaiseUsedIrq()
+		}
+		.Ok(.())
+	}
+}

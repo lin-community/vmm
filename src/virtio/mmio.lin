@@ -1,0 +1,432 @@
+//! OASIS VirtIO 1.2 MMIO v2 transport state and Split Virtqueue descriptor/avail/used ring
+//! walker with strict cycle/bounds protection over `vmm.mem.GuestMemory`.
+
+import vmm.backend
+import vmm.mem
+
+/// VirtIO MMIO magic value ("virt" in little-endian).
+pub const VIRTIO_MMIO_MAGIC: U32 = 0x7472_6976u32
+
+/// Modern VirtIO MMIO transport version 2.
+pub const VIRTIO_MMIO_VERSION: U32 = 2u32
+
+/// Pure-Lin VMM vendor identifier ("LINV").
+pub const VIRTIO_VENDOR_ID: U32 = 0x4C49_4E56u32
+
+/// Standard VirtIO device IDs.
+pub const VIRTIO_DEV_NET: U32 = 1u32
+pub const VIRTIO_DEV_BLK: U32 = 2u32
+pub const VIRTIO_DEV_CONSOLE: U32 = 3u32
+pub const VIRTIO_DEV_RNG: U32 = 4u32
+
+/// VirtIO MMIO v2 register offsets.
+pub const REG_MAGIC_VALUE: U64 = 0x000u64
+pub const REG_VERSION: U64 = 0x004u64
+pub const REG_DEVICE_ID: U64 = 0x008u64
+pub const REG_VENDOR_ID: U64 = 0x00Cu64
+pub const REG_DEVICE_FEATURES: U64 = 0x010u64
+pub const REG_DEVICE_FEATURES_SEL: U64 = 0x014u64
+pub const REG_DRIVER_FEATURES: U64 = 0x020u64
+pub const REG_DRIVER_FEATURES_SEL: U64 = 0x024u64
+pub const REG_QUEUE_SEL: U64 = 0x030u64
+pub const REG_QUEUE_NUM_MAX: U64 = 0x034u64
+pub const REG_QUEUE_NUM: U64 = 0x038u64
+pub const REG_QUEUE_READY: U64 = 0x044u64
+pub const REG_QUEUE_NOTIFY: U64 = 0x050u64
+pub const REG_INTERRUPT_STATUS: U64 = 0x060u64
+pub const REG_INTERRUPT_ACK: U64 = 0x064u64
+pub const REG_STATUS: U64 = 0x070u64
+pub const REG_QUEUE_DESC_LOW: U64 = 0x080u64
+pub const REG_QUEUE_DESC_HIGH: U64 = 0x084u64
+pub const REG_QUEUE_DRIVER_LOW: U64 = 0x090u64
+pub const REG_QUEUE_DRIVER_HIGH: U64 = 0x094u64
+pub const REG_QUEUE_DEVICE_LOW: U64 = 0x0A0u64
+pub const REG_QUEUE_DEVICE_HIGH: U64 = 0x0A4u64
+pub const REG_CONFIG_GENERATION: U64 = 0x0FCu64
+pub const REG_CONFIG_BASE: U64 = 0x100u64
+
+/// VirtIO device status bits.
+pub const STATUS_ACKNOWLEDGE: U32 = 1u32
+pub const STATUS_DRIVER: U32 = 2u32
+pub const STATUS_DRIVER_OK: U32 = 4u32
+pub const STATUS_FEATURES_OK: U32 = 8u32
+pub const STATUS_FAILED: U32 = 128u32
+
+/// Interrupt status bits.
+pub const IRQ_USED_RING: U32 = 1u32
+pub const IRQ_CONFIG_CHANGE: U32 = 2u32
+
+/// VirtIO v1 feature bit (bit 32 = `VIRTIO_F_VERSION_1`).
+pub const VIRTIO_F_VERSION_1: U64 = 1u64 << 32u64
+
+/// Split virtqueue descriptor flags.
+pub const VRING_DESC_F_NEXT: U16 = 1u16
+pub const VRING_DESC_F_WRITE: U16 = 2u16
+
+/// Maximum descriptor chain length walked per available ring entry (guards against cyclic rings).
+pub const MAX_DESC_CHAIN_LEN: I64 = 32
+
+/// Default maximum queue size per VirtIO split virtqueue.
+pub const DEFAULT_QUEUE_MAX_SIZE: U32 = 128u32
+
+/// One parsed split virtqueue descriptor entry.
+pub struct VringDesc {
+	pub addr: U64
+	pub len: U32
+	pub flags: U16
+	pub next: U16
+}
+
+def VringDesc {
+	pub fun IsWriteOnly(self) -> Bool {
+		(self.flags & VRING_DESC_F_WRITE) != 0u16
+	}
+
+	pub fun HasNext(self) -> Bool {
+		(self.flags & VRING_DESC_F_NEXT) != 0u16
+	}
+}
+
+/// Complete validated descriptor chain popped from a split virtqueue's available ring.
+pub struct DescChain {
+	pub headIdx: U16
+	pub descs: List[VringDesc]
+}
+
+/// State of a single VirtIO MMIO v2 split virtqueue.
+pub struct VirtQueue {
+	pub maxSize: U32
+	pub size: U32
+	pub ready: Bool
+	pub descAddr: U64
+	pub availAddr: U64
+	pub usedAddr: U64
+	pub nextAvail: U16
+	pub nextUsed: U16
+}
+
+def VirtQueue {
+	pub fun New(maxSize: U32) -> VirtQueue {
+		VirtQueue{
+			maxSize: maxSize
+			size: maxSize
+			ready: false
+			descAddr: 0u64
+			availAddr: 0u64
+			usedAddr: 0u64
+			nextAvail: 0u16
+			nextUsed: 0u16
+		}
+	}
+
+	pub fun Reset(var self) {
+		self.size = self.maxSize
+		self.ready = false
+		self.descAddr = 0u64
+		self.availAddr = 0u64
+		self.usedAddr = 0u64
+		self.nextAvail = 0u16
+		self.nextUsed = 0u16
+	}
+
+	/// Validates that the queue is ready and has a power-of-two size within `maxSize`.
+	pub fun IsConfigured(self) -> Bool {
+		if !self.ready || self.size == 0u32 || self.size > self.maxSize {
+			return false
+		}
+		if (self.size & self.size - 1u32) != 0u32 {
+			return false
+		}
+		self.descAddr != 0u64 && self.availAddr != 0u64 && self.usedAddr != 0u64
+	}
+
+	/// Pops the next available descriptor chain from guest RAM, or returns `.None` if caught up.
+	/// Strictly bounds chain length to `MAX_DESC_CHAIN_LEN` to prevent cyclic descriptor DoS.
+	pub fun PopAvailChain(var self, guestMem: mem.GuestMemory) -> Option[DescChain] ! backend.VmmError {
+		if !self.IsConfigured() {
+			return .Ok(.None)
+		}
+		let availIdx = try guestMem.ReadU16Le(self.availAddr + 2u64)
+		if availIdx == self.nextAvail {
+			return .Ok(.None)
+		}
+		let ringSlot = self.nextAvail as U64 % self.size as U64
+		let headIdx = try guestMem.ReadU16Le(self.availAddr + 4u64 + ringSlot * 2u64)
+		if headIdx as U32 >= self.size {
+			return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: avail head descriptor index out of range"))
+		}
+
+		let chain: List[VringDesc] = []
+		var cur = headIdx
+		var steps: I64 = 0
+		for steps < MAX_DESC_CHAIN_LEN {
+			if cur as U32 >= self.size {
+				return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain index out of range"))
+			}
+			let dOff = self.descAddr + cur as U64 * 16u64
+			let addr = try guestMem.ReadU64Le(dOff)
+			let len = try guestMem.ReadU32Le(dOff + 8u64)
+			let flags = try guestMem.ReadU16Le(dOff + 12u64)
+			let next = try guestMem.ReadU16Le(dOff + 14u64)
+			let desc = VringDesc{
+				addr: addr
+				len: len
+				flags: flags
+				next: next
+			}
+			chain.Push(desc)
+			steps += 1
+			if !desc.HasNext() {
+				self.nextAvail = self.nextAvail + 1u16
+				return .Ok(.Some(DescChain{ headIdx: headIdx; descs: chain }))
+			}
+			cur = next
+		}
+		.Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain exceeded MAX_DESC_CHAIN_LEN (possible cycle)"))
+	}
+
+	/// Publishes a completed descriptor chain into the guest's Used Ring.
+	pub fun PushUsed(
+		var self,
+		var guestMem: mem.GuestMemory,
+		headIdx: U16,
+		bytesWritten: U32,
+	) -> Unit ! backend.VmmError {
+		if !self.IsConfigured() {
+			return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: PushUsed on unconfigured queue"))
+		}
+		let slot = self.nextUsed as U64 % self.size as U64
+		let elemAddr = self.usedAddr + 4u64 + slot * 8u64
+		try guestMem.WriteU32Le(elemAddr, headIdx as U32)
+		try guestMem.WriteU32Le(elemAddr + 4u64, bytesWritten)
+		self.nextUsed = self.nextUsed + 1u16
+		try guestMem.WriteU16Le(self.usedAddr + 2u64, self.nextUsed)
+		.Ok(.())
+	}
+}
+
+/// Shared VirtIO MMIO v2 register bank embedded by every VirtIO device (`Console`, `Blk`, `Net`, `Rng`).
+pub struct MmioTransport {
+	pub deviceId: U32
+	pub deviceFeatures: U64
+	pub deviceFeaturesSel: U32
+	pub driverFeatures: U64
+	pub driverFeaturesSel: U32
+	pub queueSel: U32
+	pub queues: List[VirtQueue]
+	pub interruptStatus: U32
+	pub status: U32
+	pub configGen: U32
+}
+
+def MmioTransport {
+	pub fun New(deviceId: U32, features: U64, queueCount: I64) -> MmioTransport {
+		let qs = List[VirtQueue].WithCapacity(queueCount)
+		var i: I64 = 0
+		for i < queueCount {
+			qs.Push(VirtQueue.New(DEFAULT_QUEUE_MAX_SIZE))
+			i += 1
+		}
+		MmioTransport{
+			deviceId: deviceId
+			deviceFeatures: features | VIRTIO_F_VERSION_1
+			deviceFeaturesSel: 0u32
+			driverFeatures: 0u64
+			driverFeaturesSel: 0u32
+			queueSel: 0u32
+			queues: qs
+			interruptStatus: 0u32
+			status: 0u32
+			configGen: 0u32
+		}
+	}
+
+	/// Resets all MMIO transport registers and queues back to initial state.
+	pub fun Reset(var self) {
+		self.deviceFeaturesSel = 0u32
+		self.driverFeatures = 0u64
+		self.driverFeaturesSel = 0u32
+		self.queueSel = 0u32
+		self.interruptStatus = 0u32
+		self.status = 0u32
+		var i: I64 = 0
+		for i < self.queues.Len() {
+			var q = self.queues[i]
+			q.Reset()
+			self.queues[i] = q
+			i += 1
+		}
+	}
+
+	/// Raises the used-ring interrupt status bit.
+	pub fun RaiseUsedIrq(var self) {
+		self.interruptStatus = self.interruptStatus | IRQ_USED_RING
+	}
+
+	/// Returns true when any unacknowledged interrupt bit is pending.
+	pub fun HasPendingIrq(self) -> Bool {
+		self.interruptStatus != 0u32
+	}
+
+	/// Reads a standard VirtIO MMIO v2 transport register (`offset < 0x100`).
+	pub fun ReadCommonReg(self, offset: U64) -> U32 {
+		if offset == REG_MAGIC_VALUE {
+			return VIRTIO_MMIO_MAGIC
+		}
+		if offset == REG_VERSION {
+			return VIRTIO_MMIO_VERSION
+		}
+		if offset == REG_DEVICE_ID {
+			return self.deviceId
+		}
+		if offset == REG_VENDOR_ID {
+			return VIRTIO_VENDOR_ID
+		}
+		if offset == REG_DEVICE_FEATURES {
+			if self.deviceFeaturesSel == 0u32 {
+				return (self.deviceFeatures & 0xFFFF_FFFFu64) as U32
+			}
+			if self.deviceFeaturesSel == 1u32 {
+				return ((self.deviceFeatures >> 32u64) & 0xFFFF_FFFFu64) as U32
+			}
+			return 0u32
+		}
+		if offset == REG_QUEUE_NUM_MAX {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				return self.queues[qi].maxSize
+			}
+			return 0u32
+		}
+		if offset == REG_QUEUE_READY {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() && self.queues[qi].ready {
+				return 1u32
+			}
+			return 0u32
+		}
+		if offset == REG_INTERRUPT_STATUS {
+			return self.interruptStatus
+		}
+		if offset == REG_STATUS {
+			return self.status
+		}
+		if offset == REG_CONFIG_GENERATION {
+			return self.configGen
+		}
+		0u32
+	}
+
+	/// Writes a standard VirtIO MMIO v2 transport register (`offset < 0x100`).
+	/// Returns `.Some(queueIdx)` when the guest writes `REG_QUEUE_NOTIFY` to kick a queue.
+	pub fun WriteCommonReg(var self, offset: U64, val: U32) -> Option[U32] {
+		if offset == REG_DEVICE_FEATURES_SEL {
+			self.deviceFeaturesSel = val
+			return .None
+		}
+		if offset == REG_DRIVER_FEATURES_SEL {
+			self.driverFeaturesSel = val
+			return .None
+		}
+		if offset == REG_DRIVER_FEATURES {
+			if self.driverFeaturesSel == 0u32 {
+				self.driverFeatures = (self.driverFeatures & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
+			} else if self.driverFeaturesSel == 1u32 {
+				self.driverFeatures = (self.driverFeatures & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_SEL {
+			self.queueSel = val
+			return .None
+		}
+		if offset == REG_QUEUE_NUM {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() && val <= self.queues[qi].maxSize {
+				var q = self.queues[qi]
+				q.size = val
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_READY {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.ready = val != 0u32
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DESC_LOW {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.descAddr = (q.descAddr & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DESC_HIGH {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.descAddr = (q.descAddr & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DRIVER_LOW {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.availAddr = (q.availAddr & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DRIVER_HIGH {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.availAddr = (q.availAddr & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DEVICE_LOW {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.usedAddr = (q.usedAddr & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_DEVICE_HIGH {
+			let qi = self.queueSel as I64
+			if qi >= 0 && qi < self.queues.Len() {
+				var q = self.queues[qi]
+				q.usedAddr = (q.usedAddr & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
+				self.queues[qi] = q
+			}
+			return .None
+		}
+		if offset == REG_INTERRUPT_ACK {
+			self.interruptStatus = self.interruptStatus & ~val
+			return .None
+		}
+		if offset == REG_STATUS {
+			if val == 0u32 {
+				self.Reset()
+			} else {
+				self.status = val
+			}
+			return .None
+		}
+		if offset == REG_QUEUE_NOTIFY {
+			return .Some(val)
+		}
+		.None
+	}
+}

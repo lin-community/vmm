@@ -1,0 +1,102 @@
+//! `vmm` root facade re-exporting the platform-agnostic microVM orchestrator layers.
+//!
+//! Strict layered acyclic DAG (`0` import cycles):
+//! - Layer 0 `vmm.backend`: Frozen `HypervisorBackend` DIP trait (consumed by `hvf`, `kvm`, `oci-runtime`),
+//!   `VcpuExit`, `VcpuRegs`, `VmConfig`, `GuestMemMapping`, `MockHypervisorBackend`.
+//! - Layer 1 `vmm.mem`: `GuestMemory`, `MemRegion` (contiguous/sparse GPA regions, dirty-page tracking).
+//! - Layer 2 `vmm.boot`: ELF64 & raw-kernel loader (`LoadElf64`, `LoadRawKernel`, `BuildMinimalElf64`).
+//! - Layer 2 `vmm.virtio`: VirtIO MMIO v2 transport + `VirtioConsole`, `VirtioBlk[D]` (reuses `fs-bare.BlockDevice`),
+//!   `VirtioNet[N]` (reuses `net-bare.NetDevice`), `VirtioRng`, and `MmioBus[D, N]`.
+//! - Layer 3 `vmm.machine`: `MicroVm[B, D, N]`, `VmRunReport`, `RunStopReason`.
+//!
+//! Note: Implementors of the frozen `HypervisorBackend` DIP trait import `vmm.backend` directly.
+
+import vmm.backend as vmm_backend
+import vmm.boot as vmm_boot
+import vmm.machine as vmm_machine
+import vmm.mem as vmm_mem
+import vmm.virtio as vmm_virtio
+
+// --- Layer 0: backend ---
+pub type VmmErrorKind = vmm_backend.VmmErrorKind
+pub type VmmError = vmm_backend.VmmError
+pub type Arch = vmm_backend.Arch
+pub type VmConfig = vmm_backend.VmConfig
+pub type MemoryRegionFlags = vmm_backend.MemoryRegionFlags
+pub type GuestMemMapping = vmm_backend.GuestMemMapping
+pub type VcpuRegs = vmm_backend.VcpuRegs
+pub type VcpuExit = vmm_backend.VcpuExit
+pub type BackendCapabilities = vmm_backend.BackendCapabilities
+pub type MockHypervisorBackend = vmm_backend.MockHypervisorBackend
+
+pub const MOCK_INSN_SIZE: I64 = vmm_backend.MOCK_INSN_SIZE
+pub const MOCK_OP_NOP: U8 = vmm_backend.MOCK_OP_NOP
+pub const MOCK_OP_MMIO_READ: U8 = vmm_backend.MOCK_OP_MMIO_READ
+pub const MOCK_OP_MMIO_WRITE: U8 = vmm_backend.MOCK_OP_MMIO_WRITE
+pub const MOCK_OP_MOV_IMM: U8 = vmm_backend.MOCK_OP_MOV_IMM
+pub const MOCK_OP_MEM_WRITE_U32: U8 = vmm_backend.MOCK_OP_MEM_WRITE_U32
+pub const MOCK_OP_MEM_WRITE_U64: U8 = vmm_backend.MOCK_OP_MEM_WRITE_U64
+pub const MOCK_OP_MEM_WRITE_U16: U8 = vmm_backend.MOCK_OP_MEM_WRITE_U16
+pub const MOCK_OP_MEM_READ_U32: U8 = vmm_backend.MOCK_OP_MEM_READ_U32
+pub const MOCK_OP_IO_IN: U8 = vmm_backend.MOCK_OP_IO_IN
+pub const MOCK_OP_IO_OUT: U8 = vmm_backend.MOCK_OP_IO_OUT
+pub const MOCK_OP_IRQ_WINDOW: U8 = vmm_backend.MOCK_OP_IRQ_WINDOW
+pub const MOCK_OP_INTERRUPTED: U8 = vmm_backend.MOCK_OP_INTERRUPTED
+pub const MOCK_OP_HLT: U8 = vmm_backend.MOCK_OP_HLT
+pub const MOCK_OP_SHUTDOWN: U8 = vmm_backend.MOCK_OP_SHUTDOWN
+
+pub fun NewVmmError(kind: VmmErrorKind, message: String) -> VmmError {
+	vmm_backend.NewVmmError(kind, message)
+}
+
+pub fun EncodeMockInsn(out: List[U8], op: U8, size: U8, regA: U8, regB: U8, aux32: U32, imm64: U64) {
+	vmm_backend.EncodeMockInsn(out, op, size, regA, regB, aux32, imm64)
+}
+
+// --- Layer 1: mem ---
+pub const GUEST_PAGE_SIZE: U64 = vmm_mem.GUEST_PAGE_SIZE
+pub type MemRegion = vmm_mem.MemRegion
+pub type GuestMemory = vmm_mem.GuestMemory
+
+// --- Layer 2: boot ---
+pub type LoadedKernel = vmm_boot.LoadedKernel
+
+pub fun LoadElf64(image: Slice[U8], var guestMem: GuestMemory) -> LoadedKernel ! VmmError {
+	vmm_boot.LoadElf64(image, var guestMem)
+}
+
+pub fun LoadRawKernel(
+	image: Slice[U8],
+	loadGpa: U64,
+	arch: Arch,
+	var guestMem: GuestMemory,
+) -> LoadedKernel ! VmmError {
+	vmm_boot.LoadRawKernel(image, loadGpa, arch, var guestMem)
+}
+
+pub fun BuildMinimalElf64(arch: Arch, entryPoint: U64, loadGpa: U64, code: Slice[U8], loadMemSize: U64) -> List[U8] {
+	vmm_boot.BuildMinimalElf64(arch, entryPoint, loadGpa, code, loadMemSize)
+}
+
+// --- Layer 2: virtio ---
+pub const VIRTIO_MMIO_MAGIC: U32 = vmm_virtio.VIRTIO_MMIO_MAGIC
+pub const VIRTIO_MMIO_VERSION: U32 = vmm_virtio.VIRTIO_MMIO_VERSION
+pub const VIRTIO_DEV_NET: U32 = vmm_virtio.VIRTIO_DEV_NET
+pub const VIRTIO_DEV_BLK: U32 = vmm_virtio.VIRTIO_DEV_BLK
+pub const VIRTIO_DEV_CONSOLE: U32 = vmm_virtio.VIRTIO_DEV_CONSOLE
+pub const VIRTIO_DEV_RNG: U32 = vmm_virtio.VIRTIO_DEV_RNG
+pub const CONSOLE_MMIO_BASE: U64 = vmm_virtio.CONSOLE_MMIO_BASE
+pub const BLK_MMIO_BASE: U64 = vmm_virtio.BLK_MMIO_BASE
+pub const NET_MMIO_BASE: U64 = vmm_virtio.NET_MMIO_BASE
+pub const RNG_MMIO_BASE: U64 = vmm_virtio.RNG_MMIO_BASE
+pub const CONSOLE_IRQ: U32 = vmm_virtio.CONSOLE_IRQ
+pub const BLK_IRQ: U32 = vmm_virtio.BLK_IRQ
+pub const NET_IRQ: U32 = vmm_virtio.NET_IRQ
+pub const RNG_IRQ: U32 = vmm_virtio.RNG_IRQ
+pub type VirtioConsole = vmm_virtio.VirtioConsole
+pub type VirtioRng = vmm_virtio.VirtioRng
+
+// --- Layer 3: machine ---
+pub const DEFAULT_RAM_BASE: U64 = vmm_machine.DEFAULT_RAM_BASE
+pub type RunStopReason = vmm_machine.RunStopReason
+pub type VmRunReport = vmm_machine.VmRunReport

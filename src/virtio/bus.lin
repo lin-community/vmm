@@ -1,0 +1,109 @@
+//! MMIO device bus routing guest physical MMIO accesses to VirtIO-Console, VirtIO-Blk,
+//! VirtIO-Net, and VirtIO-Rng devices with deterministic GPA windows and IRQ lines.
+
+import fs_bare
+import net_bare
+import vmm.backend
+import vmm.mem
+
+/// Standard VirtIO MMIO v2 window size per device (4 KiB).
+pub const MMIO_SLOT_SIZE: U64 = 0x1000u64
+
+/// Default base GPA for VirtIO MMIO slots.
+pub const DEFAULT_MMIO_BASE: U64 = 0x0A00_0000u64
+pub const CONSOLE_MMIO_BASE: U64 = DEFAULT_MMIO_BASE + 0u64 * MMIO_SLOT_SIZE
+pub const BLK_MMIO_BASE: U64 = DEFAULT_MMIO_BASE + 1u64 * MMIO_SLOT_SIZE
+pub const NET_MMIO_BASE: U64 = DEFAULT_MMIO_BASE + 2u64 * MMIO_SLOT_SIZE
+pub const RNG_MMIO_BASE: U64 = DEFAULT_MMIO_BASE + 3u64 * MMIO_SLOT_SIZE
+
+/// Default VirtIO IRQ line numbers.
+pub const CONSOLE_IRQ: U32 = 1u32
+pub const BLK_IRQ: U32 = 2u32
+pub const NET_IRQ: U32 = 3u32
+pub const RNG_IRQ: U32 = 4u32
+
+/// Aggregated VirtIO MMIO device bus for a `MicroVm`.
+pub struct MmioBus[D, N] {
+	pub console: VirtioConsole
+	pub blk: VirtioBlk[D]
+	pub net: VirtioNet[N]
+	pub rng: VirtioRng
+	pub mmioReadCount: U64
+	pub mmioWriteCount: U64
+}
+
+def[D, N] MmioBus[D, N] where D: fs_bare.BlockDevice, N: net_bare.NetDevice {
+	/// Constructs a complete VirtIO MMIO v2 bus wired to `blockDev`, `netDev`, and `rngSeed`.
+	pub fun New(blockDev: D, netDev: N, rngSeed: U64) -> MmioBus[D, N] {
+		MmioBus[D, N]{
+			console: VirtioConsole.New()
+			blk: VirtioBlk[D].New(blockDev)
+			net: VirtioNet[N].New(netDev)
+			rng: VirtioRng.New(rngSeed)
+			mmioReadCount: 0u64
+			mmioWriteCount: 0u64
+		}
+	}
+
+	/// Dispatches a guest MMIO read at `gpa` (`accessSize` bytes) and returns the 32/64-bit value.
+	pub fun HandleRead(var self, gpa: U64, accessSize: U8) -> U64 {
+		_ = accessSize
+		self.mmioReadCount += 1u64
+		if gpa >= CONSOLE_MMIO_BASE && gpa < CONSOLE_MMIO_BASE + MMIO_SLOT_SIZE {
+			return self.console.ReadMmio(gpa - CONSOLE_MMIO_BASE) as U64
+		}
+		if gpa >= BLK_MMIO_BASE && gpa < BLK_MMIO_BASE + MMIO_SLOT_SIZE {
+			return self.blk.ReadMmio(gpa - BLK_MMIO_BASE) as U64
+		}
+		if gpa >= NET_MMIO_BASE && gpa < NET_MMIO_BASE + MMIO_SLOT_SIZE {
+			return self.net.ReadMmio(gpa - NET_MMIO_BASE) as U64
+		}
+		if gpa >= RNG_MMIO_BASE && gpa < RNG_MMIO_BASE + MMIO_SLOT_SIZE {
+			return self.rng.ReadMmio(gpa - RNG_MMIO_BASE) as U64
+		}
+		0u64
+	}
+
+	/// Dispatches a guest MMIO write at `gpa`, returning the IRQ line to assert if the device
+	/// raised an interrupt, or `.None`.
+	pub fun HandleWrite(
+		var self,
+		gpa: U64,
+		accessSize: U8,
+		value: U64,
+		var guestMem: mem.GuestMemory,
+	) -> Option[U32] ! backend.VmmError {
+		_ = accessSize
+		self.mmioWriteCount += 1u64
+		let val32 = (value & 0xFFFF_FFFFu64) as U32
+		if gpa >= CONSOLE_MMIO_BASE && gpa < CONSOLE_MMIO_BASE + MMIO_SLOT_SIZE {
+			try self.console.WriteMmio(gpa - CONSOLE_MMIO_BASE, val32, var guestMem)
+			if self.console.HasPendingIrq() {
+				return .Ok(.Some(CONSOLE_IRQ))
+			}
+			return .Ok(.None)
+		}
+		if gpa >= BLK_MMIO_BASE && gpa < BLK_MMIO_BASE + MMIO_SLOT_SIZE {
+			try self.blk.WriteMmio(gpa - BLK_MMIO_BASE, val32, var guestMem)
+			if self.blk.HasPendingIrq() {
+				return .Ok(.Some(BLK_IRQ))
+			}
+			return .Ok(.None)
+		}
+		if gpa >= NET_MMIO_BASE && gpa < NET_MMIO_BASE + MMIO_SLOT_SIZE {
+			try self.net.WriteMmio(gpa - NET_MMIO_BASE, val32, var guestMem)
+			if self.net.HasPendingIrq() {
+				return .Ok(.Some(NET_IRQ))
+			}
+			return .Ok(.None)
+		}
+		if gpa >= RNG_MMIO_BASE && gpa < RNG_MMIO_BASE + MMIO_SLOT_SIZE {
+			try self.rng.WriteMmio(gpa - RNG_MMIO_BASE, val32, var guestMem)
+			if self.rng.HasPendingIrq() {
+				return .Ok(.Some(RNG_IRQ))
+			}
+			return .Ok(.None)
+		}
+		.Ok(.None)
+	}
+}

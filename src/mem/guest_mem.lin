@@ -1,0 +1,356 @@
+//! Guest physical memory manager (`GuestMemory`) supporting contiguous and sparse
+//! GPA regions, overflow-safe bounds-checked reads/writes, read-only enforcement, and
+//! 4 KiB page-granular dirty-page tracking with zero OOB panics.
+
+import vmm.backend
+
+/// Standard guest physical page size used for dirty-page bitmap tracking (4 KiB).
+pub const GUEST_PAGE_SIZE: U64 = 4096u64
+
+/// Maximum single guest physical memory region size accepted by `GuestMemory` (1 GiB safety cap).
+pub const MAX_REGION_SIZE: U64 = 1024u64 * 1024u64 * 1024u64
+
+/// One contiguous guest physical address (GPA) region backed by a host byte buffer.
+pub struct MemRegion {
+	pub slotId: U32
+	pub startGpa: U64
+	pub size: U64
+	pub flags: backend.MemoryRegionFlags
+	backing: List[U8]
+	dirtyPages: List[Bool]
+	dirtyCount: I64
+}
+
+def MemRegion {
+	/// Returns the host backing `List[U8]` buffer for `HypervisorBackend.MapMemory`.
+	pub fun BackingBuffer(self) -> List[U8] {
+		self.backing
+	}
+
+	/// Returns a borrowed slice view of the host backing buffer.
+	pub fun BackingSlice(self) -> Slice[U8] {
+		self.backing.AsSlice()
+	}
+
+	/// Returns the `GuestMemMapping` descriptor for `HypervisorBackend.MapMemory`.
+	pub fun Mapping(self) -> backend.GuestMemMapping {
+		backend.GuestMemMapping{
+			slotId: self.slotId
+			guestPhysAddr: self.startGpa
+			size: self.size
+			flags: self.flags
+		}
+	}
+
+	/// Returns number of dirty 4 KiB pages currently marked in this region.
+	pub fun DirtyPageCount(self) -> I64 {
+		self.dirtyCount
+	}
+
+	/// Returns whether page index `pageIdx` is marked dirty.
+	pub fun IsPageDirty(self, pageIdx: I64) -> Bool {
+		if pageIdx < 0 || pageIdx >= self.dirtyPages.Len() {
+			return false
+		}
+		self.dirtyPages[pageIdx]
+	}
+}
+
+/// Manages one or more non-overlapping guest physical memory regions (contiguous or sparse).
+pub struct GuestMemory {
+	regions: List[MemRegion]
+	nextSlotId: U32
+}
+
+def GuestMemory {
+	/// Creates an empty sparse `GuestMemory` map.
+	pub fun New() -> GuestMemory {
+		GuestMemory{ regions: []; nextSlotId: 0u32 }
+	}
+
+	/// Convenience constructor creating a single contiguous read/write/exec RAM region.
+	pub fun Contiguous(startGpa: U64, sizeBytes: U64) -> GuestMemory ! backend.VmmError {
+		var gm = GuestMemory.New()
+		_ = try gm.AddRegion(startGpa, sizeBytes, backend.MemoryRegionFlags.ReadWriteExec())
+		.Ok(gm)
+	}
+
+	/// Adds a zero-initialized guest physical memory region `[startGpa .. startGpa + sizeBytes)`.
+	/// Rejects zero-size, overflow, and overlapping GPA ranges cleanly.
+	pub fun AddRegion(
+		var self,
+		startGpa: U64,
+		sizeBytes: U64,
+		flags: backend.MemoryRegionFlags,
+	) -> U32 ! backend.VmmError {
+		if sizeBytes == 0u64 || sizeBytes > MAX_REGION_SIZE {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: invalid region size"))
+		}
+		// Check startGpa + sizeBytes does not wrap U64.
+		if 0xFFFF_FFFF_FFFF_FFFFu64 - startGpa < sizeBytes - 1u64 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: region GPA range overflows U64"))
+		}
+		let endGpa = startGpa + sizeBytes
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			let r = self.regions[i]
+			let rEnd = r.startGpa + r.size
+			if startGpa < rEnd && r.startGpa < endGpa {
+				return .Err(backend.NewVmmError(.AlreadyExists, "vmm.mem: overlapping guest memory region"))
+			}
+			i += 1
+		}
+		let nBytes = sizeBytes as I64
+		let buf = List[U8].WithCapacity(nBytes)
+		i = 0
+		for i < nBytes {
+			buf.Push(0u8)
+			i += 1
+		}
+		let pageCount = ((sizeBytes + GUEST_PAGE_SIZE - 1u64) / GUEST_PAGE_SIZE) as I64
+		let dirty = List[Bool].WithCapacity(pageCount)
+		i = 0
+		for i < pageCount {
+			dirty.Push(false)
+			i += 1
+		}
+		let slotId = self.nextSlotId
+		self.nextSlotId += 1u32
+		self.regions.Push(MemRegion{
+			slotId: slotId
+			startGpa: startGpa
+			size: sizeBytes
+			flags: flags
+			backing: buf
+			dirtyPages: dirty
+			dirtyCount: 0
+		})
+		.Ok(slotId)
+	}
+
+	/// Returns number of configured guest physical regions.
+	pub fun RegionCount(self) -> I64 {
+		self.regions.Len()
+	}
+
+	/// Returns total bytes across all mapped guest regions.
+	pub fun TotalSize(self) -> U64 {
+		var total: U64 = 0u64
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			total += self.regions[i].size
+			i += 1
+		}
+		total
+	}
+
+	/// Returns region descriptor `idx` (`0 <= idx < RegionCount()`).
+	pub fun RegionAt(self, idx: I64) -> MemRegion ! backend.VmmError {
+		if idx < 0 || idx >= self.regions.Len() {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: region index out of range"))
+		}
+		.Ok(self.regions[idx])
+	}
+
+	/// Maps every region in this `GuestMemory` into `hypervisor` VM `vmId`.
+	pub fun MapAllInto[B](
+		self,
+		var hypervisor: B,
+		vmId: U32,
+	) -> Unit ! backend.VmmError where B: backend.HypervisorBackend {
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			let r = self.regions[i]
+			try hypervisor.MapMemory(vmId, r.Mapping(), r.BackingBuffer())
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun FindRegionForRange(self, gpa: U64, len: U64) -> I64 {
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			let r = self.regions[i]
+			if gpa >= r.startGpa && backend.RangeWithinU64(r.size, gpa - r.startGpa, len) {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun MarkDirtyRange(var self, regionIdx: I64, relOff: U64, len: U64) {
+		if len == 0u64 || !self.regions[regionIdx].flags.logDirty {
+			return
+		}
+		let firstPage = (relOff / GUEST_PAGE_SIZE) as I64
+		let lastPage = ((relOff + len - 1u64) / GUEST_PAGE_SIZE) as I64
+		var p = firstPage
+		var added: I64 = 0
+		for p <= lastPage && p < self.regions[regionIdx].dirtyPages.Len() {
+			if !self.regions[regionIdx].dirtyPages[p] {
+				self.regions[regionIdx].dirtyPages[p] = true
+				added += 1
+			}
+			p += 1
+		}
+		if added > 0 {
+			var reg = self.regions[regionIdx]
+			reg.dirtyCount += added
+			self.regions[regionIdx] = reg
+		}
+	}
+
+	/// Reads `dst.Len()` bytes from guest physical address `gpa` into `dst`.
+	pub fun ReadBytes(self, gpa: U64, dst: Slice[U8]) -> Unit ! backend.VmmError {
+		let n = dst.Len()
+		if n == 0 {
+			return .Ok(.())
+		}
+		let rIdx = self.FindRegionForRange(gpa, n as U64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical read out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.read {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
+		}
+		let off = (gpa - r.startGpa) as I64
+		var i: I64 = 0
+		for i < n {
+			dst[i] = r.backing[off + i]
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Writes `src` bytes to guest physical address `gpa`, updating dirty-page tracking.
+	pub fun WriteBytes(var self, gpa: U64, src: Slice[U8]) -> Unit ! backend.VmmError {
+		let n = src.Len()
+		if n == 0 {
+			return .Ok(.())
+		}
+		let rIdx = self.FindRegionForRange(gpa, n as U64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical write out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write to read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		let off = relOff as I64
+		var i: I64 = 0
+		for i < n {
+			self.regions[rIdx].backing[off + i] = src[i]
+			i += 1
+		}
+		self.MarkDirtyRange(rIdx, relOff, n as U64)
+		.Ok(.())
+	}
+
+	/// Zero-fills `len` bytes starting at `gpa` (used for ELF BSS zeroing).
+	pub fun ZeroFill(var self, gpa: U64, len: U64) -> Unit ! backend.VmmError {
+		if len == 0u64 {
+			return .Ok(.())
+		}
+		let rIdx = self.FindRegionForRange(gpa, len)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest ZeroFill out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: ZeroFill on read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		let off = relOff as I64
+		let n = len as I64
+		var i: I64 = 0
+		for i < n {
+			self.regions[rIdx].backing[off + i] = 0u8
+			i += 1
+		}
+		self.MarkDirtyRange(rIdx, relOff, len)
+		.Ok(.())
+	}
+
+	pub fun ReadU8(self, gpa: U64) -> U8 ! backend.VmmError {
+		let b: Array[U8, 1] = Array.Zero()
+		try self.ReadBytes(gpa, b.AsSlice())
+		.Ok(b[0])
+	}
+
+	pub fun ReadU16Le(self, gpa: U64) -> U16 ! backend.VmmError {
+		let b: Array[U8, 2] = Array.Zero()
+		try self.ReadBytes(gpa, b.AsSlice())
+		.Ok(backend.ReadU16Le(b.AsSlice(), 0))
+	}
+
+	pub fun ReadU32Le(self, gpa: U64) -> U32 ! backend.VmmError {
+		let b: Array[U8, 4] = Array.Zero()
+		try self.ReadBytes(gpa, b.AsSlice())
+		.Ok(backend.ReadU32Le(b.AsSlice(), 0))
+	}
+
+	pub fun ReadU64Le(self, gpa: U64) -> U64 ! backend.VmmError {
+		let b: Array[U8, 8] = Array.Zero()
+		try self.ReadBytes(gpa, b.AsSlice())
+		.Ok(backend.ReadU64Le(b.AsSlice(), 0))
+	}
+
+	pub fun WriteU8(var self, gpa: U64, v: U8) -> Unit ! backend.VmmError {
+		var b: Array[U8, 1] = Array.Zero()
+		b[0] = v
+		self.WriteBytes(gpa, b.AsSlice())
+	}
+
+	pub fun WriteU16Le(var self, gpa: U64, v: U16) -> Unit ! backend.VmmError {
+		let b: Array[U8, 2] = Array.Zero()
+		backend.WriteU16Le(b.AsSlice(), 0, v)
+		self.WriteBytes(gpa, b.AsSlice())
+	}
+
+	pub fun WriteU32Le(var self, gpa: U64, v: U32) -> Unit ! backend.VmmError {
+		let b: Array[U8, 4] = Array.Zero()
+		backend.WriteU32Le(b.AsSlice(), 0, v)
+		self.WriteBytes(gpa, b.AsSlice())
+	}
+
+	pub fun WriteU64Le(var self, gpa: U64, v: U64) -> Unit ! backend.VmmError {
+		let b: Array[U8, 8] = Array.Zero()
+		backend.WriteU64Le(b.AsSlice(), 0, v)
+		self.WriteBytes(gpa, b.AsSlice())
+	}
+
+	/// Returns total dirty 4 KiB pages across all guest regions.
+	pub fun TotalDirtyPages(self) -> I64 {
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			total += self.regions[i].dirtyCount
+			i += 1
+		}
+		total
+	}
+
+	/// Clears all dirty-page flags across all regions and returns how many were cleared.
+	pub fun ClearDirtyPages(var self) -> I64 {
+		var cleared: I64 = 0
+		var i: I64 = 0
+		for i < self.regions.Len() {
+			var p: I64 = 0
+			for p < self.regions[i].dirtyPages.Len() {
+				if self.regions[i].dirtyPages[p] {
+					self.regions[i].dirtyPages[p] = false
+					cleared += 1
+				}
+				p += 1
+			}
+			var reg = self.regions[i]
+			reg.dirtyCount = 0
+			self.regions[i] = reg
+			i += 1
+		}
+		cleared
+	}
+}
