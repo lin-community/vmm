@@ -90,24 +90,37 @@ def[D] VirtioBlk[D] where D: fs_bare.BlockDevice {
 		.Ok(.())
 	}
 
-	fun ReadSectorsFromBlockDev(self, startByte: U64, dst: Slice[U8]) -> Bool {
+	fun ReadSectorsToGuest(
+		self,
+		startByte: U64,
+		dstGpa: U64,
+		reqLen: U64,
+		blkBuf: Slice[U8],
+		var guestMem: mem.GuestMemory,
+	) -> Bool ! backend.VmmError {
 		let blkSize = self.device.BlockSize() as U64
 		let totalBytes = self.device.BlockCount() as U64 * blkSize
-		let reqLen = dst.Len() as U64
 		if !backend.RangeWithinU64(totalBytes, startByte, reqLen) {
-			return false
+			return .Ok(false)
 		}
-		let blkBuf = List[U8].WithCapacity(blkSize as I64)
-		var z: I64 = 0
-		for z < blkSize as I64 {
-			blkBuf.Push(0u8)
-			z += 1
-		}
+		let blkSlice = blkBuf[0..blkSize as I64]
 		var copied: U64 = 0u64
 		for copied < reqLen {
 			let curByte = startByte + copied
-			let blkId = (curByte / blkSize) as I64
-			let inBlkOff = (curByte % blkSize) as I64
+			let blkId = if blkSize == 4096u64 {
+				(curByte >> 12u64) as I64
+			} else if blkSize == 512u64 {
+				(curByte >> 9u64) as I64
+			} else {
+				(curByte / blkSize) as I64
+			}
+			let inBlkOff = if blkSize == 4096u64 {
+				(curByte & 4095u64) as I64
+			} else if blkSize == 512u64 {
+				(curByte & 511u64) as I64
+			} else {
+				(curByte % blkSize) as I64
+			}
 			let chunk = blkSize - inBlkOff as U64
 			let rem = reqLen - copied
 			let take = if chunk < rem {
@@ -115,38 +128,47 @@ def[D] VirtioBlk[D] where D: fs_bare.BlockDevice {
 			} else {
 				rem as I64
 			}
-			match self.device.ReadBlock(blkId, blkBuf.AsSlice()) {
+			match self.device.ReadBlock(blkId, blkSlice) {
 				.Ok(_) => {}
-				.Err(_) => return false
+				.Err(_) => return .Ok(false)
 			}
-			var i: I64 = 0
-			for i < take {
-				dst[copied as I64 + i] = blkBuf[inBlkOff + i]
-				i += 1
-			}
+			try guestMem.WriteBytes(dstGpa + copied, blkSlice[inBlkOff..inBlkOff + take])
 			copied += take as U64
 		}
-		true
+		.Ok(true)
 	}
 
-	fun WriteSectorsToBlockDev(var self, startByte: U64, src: Slice[U8]) -> Bool {
+	fun WriteSectorsFromGuest(
+		var self,
+		startByte: U64,
+		srcGpa: U64,
+		reqLen: U64,
+		blkBuf: Slice[U8],
+		guestMem: mem.GuestMemory,
+	) -> Bool ! backend.VmmError {
 		let blkSize = self.device.BlockSize() as U64
 		let totalBytes = self.device.BlockCount() as U64 * blkSize
-		let reqLen = src.Len() as U64
 		if !backend.RangeWithinU64(totalBytes, startByte, reqLen) {
-			return false
+			return .Ok(false)
 		}
-		let blkBuf = List[U8].WithCapacity(blkSize as I64)
-		var z: I64 = 0
-		for z < blkSize as I64 {
-			blkBuf.Push(0u8)
-			z += 1
-		}
+		let blkSlice = blkBuf[0..blkSize as I64]
 		var written: U64 = 0u64
 		for written < reqLen {
 			let curByte = startByte + written
-			let blkId = (curByte / blkSize) as I64
-			let inBlkOff = (curByte % blkSize) as I64
+			let blkId = if blkSize == 4096u64 {
+				(curByte >> 12u64) as I64
+			} else if blkSize == 512u64 {
+				(curByte >> 9u64) as I64
+			} else {
+				(curByte / blkSize) as I64
+			}
+			let inBlkOff = if blkSize == 4096u64 {
+				(curByte & 4095u64) as I64
+			} else if blkSize == 512u64 {
+				(curByte & 511u64) as I64
+			} else {
+				(curByte % blkSize) as I64
+			}
 			let chunk = blkSize - inBlkOff as U64
 			let rem = reqLen - written
 			let take = if chunk < rem {
@@ -156,140 +178,163 @@ def[D] VirtioBlk[D] where D: fs_bare.BlockDevice {
 			}
 			// Sub-block write requires read-modify-write via BlockDevice.ReadBlock.
 			if inBlkOff != 0 || take as U64 != blkSize {
-				match self.device.ReadBlock(blkId, blkBuf.AsSlice()) {
+				match self.device.ReadBlock(blkId, blkSlice) {
 					.Ok(_) => {}
-					.Err(_) => return false
+					.Err(_) => return .Ok(false)
 				}
 			}
-			var i: I64 = 0
-			for i < take {
-				blkBuf[inBlkOff + i] = src[written as I64 + i]
-				i += 1
-			}
-			match self.device.WriteBlock(blkId, blkBuf.AsSlice()) {
+			try guestMem.ReadBytes(srcGpa + written, blkSlice[inBlkOff..inBlkOff + take])
+			match self.device.WriteBlock(blkId, blkSlice) {
 				.Ok(_) => {}
-				.Err(_) => return false
+				.Err(_) => return .Ok(false)
 			}
 			written += take as U64
 		}
-		true
+		.Ok(true)
 	}
 
 	/// Processes all available VirtIO-Blk request descriptor chains on Queue 0.
 	pub fun ProcessQueue(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
 		var q = self.transport.queues[0]
+		if !q.IsConfigured() {
+			return .Ok(.())
+		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(.())
+		}
 		var processed = false
-		for true {
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					let descCount = chain.descs.Len()
-					if descCount < 2 {
-						return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: blk request requires >=2 descriptors"))
-					}
-					let hdrDesc = chain.descs[0]
-					let statusDesc = chain.descs[descCount - 1]
-					if hdrDesc.IsWriteOnly() || hdrDesc.len < 16u32 ||
-							!statusDesc.IsWriteOnly() || statusDesc.len < 1u32 {
-						return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: malformed blk header or status descriptor"))
-					}
-					let hdrBuf: Array[U8, 16] = Array.Zero()
-					try guestMem.ReadBytes(hdrDesc.addr, hdrBuf.AsSlice())
-					let reqType = backend.ReadU32Le(hdrBuf.AsSlice(), 0)
-					let sector = backend.ReadU64Le(hdrBuf.AsSlice(), 8)
-					let startByte = sector * VIRTIO_BLK_SECTOR_SIZE
-
-					var status = VIRTIO_BLK_S_OK
-					var bytesWrittenToGuest: U32 = 1u32
-
-					if reqType == VIRTIO_BLK_T_IN {
-						var curOff = startByte
-						var i: I64 = 1
-						for i < descCount - 1 {
-							let d = chain.descs[i]
-							if !d.IsWriteOnly() || d.len as U64 % VIRTIO_BLK_SECTOR_SIZE != 0u64 {
-								status = VIRTIO_BLK_S_IOERR
-								break
-							}
-							let n = d.len as I64
-							let tmp = List[U8].WithCapacity(n)
-							var k: I64 = 0
-							for k < n {
-								tmp.Push(0u8)
-								k += 1
-							}
-							if !self.ReadSectorsFromBlockDev(curOff, tmp.AsSlice()) {
-								status = VIRTIO_BLK_S_IOERR
-								break
-							}
-							try guestMem.WriteBytes(d.addr, tmp.AsSlice())
-							bytesWrittenToGuest += d.len
-							curOff += d.len as U64
-							i += 1
-						}
-						if status == VIRTIO_BLK_S_OK {
-							self.readsProcessed += 1u64
-						}
-					} else if reqType == VIRTIO_BLK_T_OUT {
-						var curOff = startByte
-						var i: I64 = 1
-						for i < descCount - 1 {
-							let d = chain.descs[i]
-							if d.IsWriteOnly() || d.len as U64 % VIRTIO_BLK_SECTOR_SIZE != 0u64 {
-								status = VIRTIO_BLK_S_IOERR
-								break
-							}
-							let n = d.len as I64
-							let tmp = List[U8].WithCapacity(n)
-							var k: I64 = 0
-							for k < n {
-								tmp.Push(0u8)
-								k += 1
-							}
-							try guestMem.ReadBytes(d.addr, tmp.AsSlice())
-							if !self.WriteSectorsToBlockDev(curOff, tmp.AsSlice()) {
-								status = VIRTIO_BLK_S_IOERR
-								break
-							}
-							curOff += d.len as U64
-							i += 1
-						}
-						if status == VIRTIO_BLK_S_OK {
-							self.writesProcessed += 1u64
-						}
-					} else if reqType == VIRTIO_BLK_T_FLUSH {
-						match self.device.Sync() {
-							.Ok(_) => {
-								self.flushesProcessed += 1u64
-							}
-							.Err(_) => {
-								status = VIRTIO_BLK_S_IOERR
-							}
-						}
-					} else if reqType == VIRTIO_BLK_T_GET_ID {
-						if descCount >= 3 && chain.descs[1].IsWriteOnly() {
-							let idBytes = b"lin-vmm-blk0"
-							let cap = chain.descs[1].len as I64
-							let take = if idBytes.Len() < cap {
-								idBytes.Len()
-							} else {
-								cap
-							}
-							try guestMem.WriteBytes(chain.descs[1].addr, idBytes[0..take])
-							bytesWrittenToGuest += take as U32
-						} else {
-							status = VIRTIO_BLK_S_IOERR
-						}
-					} else {
-						status = VIRTIO_BLK_S_UNSUPP
-					}
-
-					try guestMem.WriteU8(statusDesc.addr, status)
-					try q.PushUsed(var guestMem, chain.headIdx, bytesWrittenToGuest)
-					processed = true
-				}
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		let hdrBuf: Array[U8, 16] = Array.Zero()
+		let hdrSlice = hdrBuf.AsSlice()
+		let stackBlk: Array[U8, 4096] = Array.Zero()
+		let blkSize = self.device.BlockSize()
+		var heapBlk: Option[List[U8]] = .None
+		for q.nextAvail != availIdx {
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			let descCount = chain.count
+			if descCount < 2 {
+				return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: blk request requires >=2 descriptors"))
 			}
+			let hdrDesc = descSlice[0]
+			let statusDesc = descSlice[descCount - 1]
+			if hdrDesc.IsWriteOnly() || hdrDesc.len < 16u32 || !statusDesc.IsWriteOnly() || statusDesc.len < 1u32 {
+				return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: malformed blk header or status descriptor"))
+			}
+			try guestMem.ReadBytes(hdrDesc.addr, hdrSlice)
+			let reqType = backend.ReadU32Le(hdrSlice, 0)
+			let sector = backend.ReadU64Le(hdrSlice, 8)
+			let startByte = sector * VIRTIO_BLK_SECTOR_SIZE
+
+			var status = VIRTIO_BLK_S_OK
+			var bytesWrittenToGuest: U32 = 1u32
+
+			if reqType == VIRTIO_BLK_T_IN {
+				let blkSlice = if blkSize <= 4096 {
+					stackBlk.AsSlice()
+				} else {
+					match heapBlk {
+						.Some(buf) => buf.AsSlice()
+						.None => {
+							let buf = List[U8].WithCapacity(blkSize)
+							var z: I64 = 0
+							for z < blkSize {
+								buf.Push(0u8)
+								z += 1
+							}
+							heapBlk = .Some(buf)
+							buf.AsSlice()
+						}
+					}
+				}
+				var curOff = startByte
+				var i: I64 = 1
+				for i < descCount - 1 {
+					let d = descSlice[i]
+					if !d.IsWriteOnly() || ((d.len as U64) & VIRTIO_BLK_SECTOR_SIZE - 1u64) != 0u64 {
+						status = VIRTIO_BLK_S_IOERR
+						break
+					}
+					let ok = try self.ReadSectorsToGuest(curOff, d.addr, d.len as U64, blkSlice, var guestMem)
+					if !ok {
+						status = VIRTIO_BLK_S_IOERR
+						break
+					}
+					bytesWrittenToGuest += d.len
+					curOff += d.len as U64
+					i += 1
+				}
+				if status == VIRTIO_BLK_S_OK {
+					self.readsProcessed += 1u64
+				}
+			} else if reqType == VIRTIO_BLK_T_OUT {
+				let blkSlice = if blkSize <= 4096 {
+					stackBlk.AsSlice()
+				} else {
+					match heapBlk {
+						.Some(buf) => buf.AsSlice()
+						.None => {
+							let buf = List[U8].WithCapacity(blkSize)
+							var z: I64 = 0
+							for z < blkSize {
+								buf.Push(0u8)
+								z += 1
+							}
+							heapBlk = .Some(buf)
+							buf.AsSlice()
+						}
+					}
+				}
+				var curOff = startByte
+				var i: I64 = 1
+				for i < descCount - 1 {
+					let d = descSlice[i]
+					if d.IsWriteOnly() || ((d.len as U64) & VIRTIO_BLK_SECTOR_SIZE - 1u64) != 0u64 {
+						status = VIRTIO_BLK_S_IOERR
+						break
+					}
+					let ok = try self.WriteSectorsFromGuest(curOff, d.addr, d.len as U64, blkSlice, guestMem)
+					if !ok {
+						status = VIRTIO_BLK_S_IOERR
+						break
+					}
+					curOff += d.len as U64
+					i += 1
+				}
+				if status == VIRTIO_BLK_S_OK {
+					self.writesProcessed += 1u64
+				}
+			} else if reqType == VIRTIO_BLK_T_FLUSH {
+				match self.device.Sync() {
+					.Ok(_) => {
+						self.flushesProcessed += 1u64
+					}
+					.Err(_) => {
+						status = VIRTIO_BLK_S_IOERR
+					}
+				}
+			} else if reqType == VIRTIO_BLK_T_GET_ID {
+				if descCount >= 3 && descSlice[1].IsWriteOnly() {
+					let idBytes = b"lin-vmm-blk0"
+					let cap = descSlice[1].len as I64
+					let take = if idBytes.Len() < cap {
+						idBytes.Len()
+					} else {
+						cap
+					}
+					try guestMem.WriteBytes(descSlice[1].addr, idBytes[0..take])
+					bytesWrittenToGuest += take as U32
+				} else {
+					status = VIRTIO_BLK_S_IOERR
+				}
+			} else {
+				status = VIRTIO_BLK_S_UNSUPP
+			}
+
+			try guestMem.WriteU8(statusDesc.addr, status)
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, bytesWrittenToGuest)
+			processed = true
 		}
 		self.transport.queues[0] = q
 		if processed {

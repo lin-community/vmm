@@ -31,6 +31,8 @@ def VirtioRng {
 		self.transport.HasPendingIrq()
 	}
 
+	@Inline
+	@NoGC
 	fun NextU64(var self) -> U64 {
 		self.state = self.state + 0x9E37_79B9_7F4A_7C15u64
 		var z = self.state
@@ -64,38 +66,54 @@ def VirtioRng {
 	/// Fills all writable guest descriptor buffers queued on Queue 0 with entropy bytes.
 	pub fun ProcessQueue(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
 		var q = self.transport.queues[0]
+		if !q.IsConfigured() {
+			return .Ok(.())
+		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(.())
+		}
 		var processed = false
-		for true {
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					var totalWritten: U32 = 0u32
-					var i: I64 = 0
-					for i < chain.descs.Len() {
-						let d = chain.descs[i]
-						if d.IsWriteOnly() && d.len > 0u32 {
-							let n = d.len as I64
-							let tmp = List[U8].WithCapacity(n)
-							var k: I64 = 0
-							var word: U64 = 0u64
-							for k < n {
-								if k % 8 == 0 {
-									word = self.NextU64()
-								}
-								tmp.Push(((word >> ((k % 8 * 8) as U64)) & 0xFFu64) as U8)
-								k += 1
-							}
-							try guestMem.WriteBytes(d.addr, tmp.AsSlice())
-							totalWritten += d.len
-							self.bytesGenerated += d.len as U64
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		let chunkBuf: Array[U8, 256] = Array.Zero()
+		let chunkSlice = chunkBuf.AsSlice()
+		for q.nextAvail != availIdx {
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			var totalWritten: U32 = 0u32
+			var i: I64 = 0
+			for i < chain.count {
+				let d = descSlice[i]
+				if d.IsWriteOnly() && d.len > 0u32 {
+					let n = d.len as I64
+					var filled: I64 = 0
+					for filled < n {
+						let rem = n - filled
+						let step = if rem < 256 { rem } else { 256 }
+						var pos: I64 = 0
+						for pos + 8 <= step {
+							backend.WriteU64Le(chunkSlice, pos, self.NextU64())
+							pos += 8
 						}
-						i += 1
+						if pos < step {
+							let word = self.NextU64()
+							var b: I64 = 0
+							for pos < step {
+								chunkSlice[pos] = ((word >> ((b * 8) as U64)) & 0xFFu64) as U8
+								pos += 1
+								b += 1
+							}
+						}
+						try guestMem.WriteBytes(d.addr + filled as U64, chunkSlice[0..step])
+						filled += step
 					}
-					try q.PushUsed(var guestMem, chain.headIdx, totalWritten)
-					processed = true
+					totalWritten += d.len
+					self.bytesGenerated += d.len as U64
 				}
+				i += 1
 			}
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, totalWritten)
+			processed = true
 		}
 		self.transport.queues[0] = q
 		if processed {

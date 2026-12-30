@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-平台无关的纯 Lin 微型虚拟机（microVM）编排器，正式冻结 `HypervisorBackend` DIP 契约（供 `hvf`、`kvm` 与 `oci-runtime` 消费）。采用严格无环分层 DAG 源码布局，提供带脏页追踪的 `GuestMemory`、ELF64/裸内核引导加载器、VirtIO MMIO v2 设备族（`VirtioConsole`、`VirtioBlk`、`VirtioNet`、`VirtioRng`）以及完整离线 `MockHypervisorBackend`。要求 Lin `>=0.22.0`。
+平台无关的纯 Lin 微型虚拟机（microVM）编排器，正式冻结 `HypervisorBackend` DIP 契约（供 `hvf`、`kvm` 与 `oci-runtime` 消费）。采用严格无环分层 DAG 源码布局，提供带脏页追踪的 `GuestMemory`、ELF64/裸内核引导加载器、VirtIO MMIO v2 设备族（`VirtioConsole`、`VirtioBlk`、`VirtioNet`、`VirtioRng`）以及完整离线 `MockHypervisorBackend`。要求 Lin `>=0.22.0-rc.1`。
 
 ## 分层无环 DAG 架构（零循环导入）
 
@@ -16,7 +16,7 @@ Layer 2 (设备层):   vmm.virtio ───────┐  (src/virtio/{mmio,co
                       │               │
 Layer 1 (内存层):   vmm.mem ──────────┘  (src/mem/guest_mem.lin)
                       │
-Layer 0 (叶子层):   vmm.backend          (src/backend/{error,hypervisor}.lin)
+Layer 0 (叶子层):   vmm.backend          (src/backend/{error,hypervisor,mock}.lin)
 ```
 
 - **零重复实现**：`VirtioBlk[D]` 直接复用 `lin-community/fs-bare` 的 `BlockDevice` DIP 契约；`VirtioNet[N]` 直接复用 `lin-community/net-bare` 的 `NetDevice` DIP 契约。
@@ -53,9 +53,9 @@ pub trait HypervisorBackend {
 
 ```toml
 [dependencies]
-vmm = { pkg = "lin-community/vmm", version = ">=0.1.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
-net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+vmm = { pkg = "lin-community/vmm", version = "^0.1.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
 ```
 
 ```lin
@@ -84,21 +84,24 @@ fun BootMicroVm(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice
 
 ## 基准测试
 
-在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 3 --time 150ms .` 实测结果：
+在 `aarch64-macos`（`lin 0.22.0-rc.1`，纯 Lin，`0 unsafe`，`0` FFI）下运行 `lin bench --opt speed --samples 5 --time 200ms .` 实测结果：
 
-| Benchmark | 中位数 | 均值 | 吞吐量 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchVmmGuestMemRw4K` | `8.7 us` | `8.7 us` | `901.2 MB/s` | `0 B` | `0` |
-| `BenchVmmVirtioBlkRead512` | `47.9 us` | `47.9 us` | `10.2 MB/s` | `4.7 KB` | `6` |
-| `BenchVmmElf64Load` | `4.4 us` | `4.4 us` | `894.8 MB/s` | `0 B` | `0` |
+| Benchmark | `0.1.0` 中位数 | `0.1.1` 中位数 | 加速比 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchVmmGuestMemRw4K` | `6.4 us` (`1.19 GB/s`) | `2.4 us` | **2.67×** | `3.20 GB/s` | `0 B` | `0` |
+| `BenchVmmVirtioBlkRead512` | `46.5 us` (`4.8 KB`, `6 allocs`) | `2.7 us` | **17.2×** | `183.6 MB/s` | `0 B` | `0` |
+| `BenchVmmElf64Load` | `3.8 us` (`1020.5 MB/s`) | `944.3 ns` | **4.02×** | `4.04 GB/s` | `0 B` | `0` |
+| `BenchVmmVirtioNetTx64` | — | `656.1 ns` | — | `93.0 MB/s` | `0 B` | `0` |
 
 ## 跨目标验证
 
-以下 4 个目标均以 `0` 警告通过 `lin check --deny-warnings`：
-- `native --include-tests`
+以下 6 个目标均以 `0` 警告通过 `lin check --deny-warnings --include-tests`，并通过 `lin test --no-cache` 与 `lin test --no-cache --race`：
+- `native`
 - `--target x86_64-linux`
 - `--target aarch64-linux`
+- `--target x86_64-windows`
 - `--target wasm32-wasi`
+- `--target js-none`
 
 ## 许可证
 

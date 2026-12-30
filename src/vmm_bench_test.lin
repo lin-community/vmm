@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import fs_bare
+import net_bare
 import std.testing
 import vmm.virtio as vmm_virtio
 
@@ -128,5 +129,60 @@ fun BenchVmmElf64Load(b: ^testing.Bench) {
 			.Err(e) => panic e.ToString()
 		}
 		b.Keep(entry)
+	}
+}
+
+struct BenchNetState {
+	gm: GuestMemory
+	vnet: vmm_virtio.VirtioNet[net_bare.LoopbackNetDevice]
+	peer: net_bare.LoopbackNetDevice
+	availIdx: U16
+	rxBuf: Array[U8, 128]
+}
+
+@Bench
+fun BenchVmmVirtioNetTx64(b: ^testing.Bench) {
+	let mac: Array[U8, 6] = [0x02u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+	let nic = net_bare.LoopbackNetDevice.New(mac, net_bare.DEFAULT_MTU)
+	let peer = net_bare.LoopbackNetDevice.New([0x02u8, 1u8, 2u8, 3u8, 4u8, 6u8], net_bare.DEFAULT_MTU)
+	var gm = match GuestMemory.Contiguous(DEFAULT_RAM_BASE, 65536u64) {
+		.Ok(g) => g
+		.Err(e) => panic e.ToString()
+	}
+	var vnet = vmm_virtio.VirtioNet[net_bare.LoopbackNetDevice].New(nic)
+	let desc = DEFAULT_RAM_BASE + 0x1000u64
+	let avail = DEFAULT_RAM_BASE + 0x2000u64
+	let used = DEFAULT_RAM_BASE + 0x3000u64
+	let pkt = DEFAULT_RAM_BASE + 0x4000u64
+	let frame = BenchZeroBuf(64)
+	_ = gm.WriteBytes(pkt + 12u64, frame.AsSlice())
+	_ = gm.WriteU64Le(desc + 0u64, pkt)
+	_ = gm.WriteU32Le(desc + 8u64, 76u32)
+	_ = gm.WriteU16Le(desc + 12u64, 0u16)
+	_ = gm.WriteU16Le(desc + 14u64, 0u16)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_SEL, 1u32, var gm)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_NUM, 8u32, var gm)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_DESC_LOW, (desc & 0xFFFF_FFFFu64) as U32, var gm)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_DRIVER_LOW, (avail & 0xFFFF_FFFFu64) as U32, var gm)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_DEVICE_LOW, (used & 0xFFFF_FFFFu64) as U32, var gm)
+	_ = vnet.WriteMmio(vmm_virtio.REG_QUEUE_READY, 1u32, var gm)
+
+	let st = box BenchNetState{
+		gm: gm
+		vnet: vnet
+		peer: peer
+		availIdx: 0u16
+		rxBuf: Array.Zero()
+	}
+	b.SetBytes(64)
+	b.Iter { =>
+		let slot = ((*st).availIdx as U64) & 7u64
+		_ = (*st).gm.WriteU16Le(avail + 4u64 + slot * 2u64, 0u16)
+		(*st).availIdx = (*st).availIdx + 1u16
+		_ = (*st).gm.WriteU16Le(avail + 2u64, (*st).availIdx)
+		_ = (*st).vnet.WriteMmio(vmm_virtio.REG_QUEUE_NOTIFY, 1u32, var (*st).gm)
+		_ = net_bare.TransferLoopback(var (*st).vnet.device, var (*st).peer)
+		let got = (*st).peer.RecvFrame((*st).rxBuf.AsSlice())
+		b.Keep(got)
 	}
 }

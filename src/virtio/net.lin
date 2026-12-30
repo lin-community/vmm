@@ -92,47 +92,40 @@ def[N] VirtioNet[N] where N: net_bare.NetDevice {
 		if !q.IsConfigured() {
 			return .Ok(0)
 		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(0)
+		}
 		var delivered: I64 = 0
-		let frameBuf: Array[U8, 1600] = Array.Zero()
-		let hdrBuf: Array[U8, 12] = Array.Zero()
-		for true {
-			// Peek whether guest has an available RX buffer before pulling from NetDevice.
-			let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
-			if availIdx == q.nextAvail {
-				break
-			}
-			let frameLen = self.device.RecvFrame(frameBuf.AsSlice())
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		// Combined 12-byte zeroed virtio_net_hdr_v1 + up to 1600-byte raw Ethernet frame (zero heap alloc).
+		let pktBuf: Array[U8, 1612] = Array.Zero()
+		let pktSlice = pktBuf.AsSlice()
+		let payloadSlice = pktSlice[VIRTIO_NET_HDR_SIZE..VIRTIO_NET_HDR_SIZE + VIRTIO_NET_MAX_FRAME]
+		for q.nextAvail != availIdx {
+			let frameLen = self.device.RecvFrame(payloadSlice)
 			if frameLen <= 0 {
 				break
 			}
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					// Assemble 12-byte virtio_net_hdr_v1 + raw L2 Ethernet frame.
-					let totalLen = VIRTIO_NET_HDR_SIZE + frameLen
-					let combined = List[U8].WithCapacity(totalLen)
-					combined.AppendSlice(hdrBuf.AsSlice())
-					combined.AppendSlice(frameBuf.AsSlice()[0..frameLen])
-
-					var written: I64 = 0
-					var i: I64 = 0
-					for i < chain.descs.Len() && written < totalLen {
-						let d = chain.descs[i]
-						if d.IsWriteOnly() && d.len > 0u32 {
-							let cap = d.len as I64
-							let rem = totalLen - written
-							let take = if cap < rem { cap } else { rem }
-							try guestMem.WriteBytes(d.addr, combined.AsSlice()[written..written + take])
-							written += take
-						}
-						i += 1
-					}
-					try q.PushUsed(var guestMem, chain.headIdx, written as U32)
-					self.rxFramesDelivered += 1u64
-					delivered += 1
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			let totalLen = VIRTIO_NET_HDR_SIZE + frameLen
+			var written: I64 = 0
+			var i: I64 = 0
+			for i < chain.count && written < totalLen {
+				let d = descSlice[i]
+				if d.IsWriteOnly() && d.len > 0u32 {
+					let cap = d.len as I64
+					let rem = totalLen - written
+					let take = if cap < rem { cap } else { rem }
+					try guestMem.WriteBytes(d.addr, pktSlice[written..written + take])
+					written += take
 				}
+				i += 1
 			}
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, written as U32)
+			self.rxFramesDelivered += 1u64
+			delivered += 1
 		}
 		self.transport.queues[0] = q
 		if delivered > 0 {
@@ -145,44 +138,45 @@ def[N] VirtioNet[N] where N: net_bare.NetDevice {
 	/// raw Ethernet frames to `NetDevice.SendFrame`.
 	pub fun ProcessTx(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
 		var q = self.transport.queues[1]
+		if !q.IsConfigured() {
+			return .Ok(.())
+		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(.())
+		}
 		var processed = false
-		for true {
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					let packet: List[U8] = []
-					var i: I64 = 0
-					for i < chain.descs.Len() {
-						let d = chain.descs[i]
-						if !d.IsWriteOnly() && d.len > 0u32 {
-							let n = d.len as I64
-							if packet.Len() + n > VIRTIO_NET_HDR_SIZE + VIRTIO_NET_MAX_FRAME {
-								return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: net TX frame exceeds max length"))
-							}
-							let tmp = List[U8].WithCapacity(n)
-							var k: I64 = 0
-							for k < n {
-								tmp.Push(0u8)
-								k += 1
-							}
-							try guestMem.ReadBytes(d.addr, tmp.AsSlice())
-							packet.AppendSlice(tmp.AsSlice())
-						}
-						i += 1
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		let pktBuf: Array[U8, 1612] = Array.Zero()
+		let pktSlice = pktBuf.AsSlice()
+		let maxTotal = VIRTIO_NET_HDR_SIZE + VIRTIO_NET_MAX_FRAME
+		for q.nextAvail != availIdx {
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			var pktLen: I64 = 0
+			var i: I64 = 0
+			for i < chain.count {
+				let d = descSlice[i]
+				if !d.IsWriteOnly() && d.len > 0u32 {
+					let n = d.len as I64
+					if pktLen + n > maxTotal {
+						return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: net TX frame exceeds max length"))
 					}
-					if packet.Len() > VIRTIO_NET_HDR_SIZE {
-						let frame = packet.AsSlice()[VIRTIO_NET_HDR_SIZE..packet.Len()]
-						if self.device.SendFrame(frame) {
-							self.txFramesSent += 1u64
-						} else {
-							self.txFramesDropped += 1u64
-						}
-					}
-					try q.PushUsed(var guestMem, chain.headIdx, 0u32)
-					processed = true
+					try guestMem.ReadBytes(d.addr, pktSlice[pktLen..pktLen + n])
+					pktLen += n
+				}
+				i += 1
+			}
+			if pktLen > VIRTIO_NET_HDR_SIZE {
+				let frame = pktSlice[VIRTIO_NET_HDR_SIZE..pktLen]
+				if self.device.SendFrame(frame) {
+					self.txFramesSent += 1u64
+				} else {
+					self.txFramesDropped += 1u64
 				}
 			}
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, 0u32)
+			processed = true
 		}
 		self.transport.queues[1] = q
 		if processed {

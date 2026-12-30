@@ -1,6 +1,6 @@
 [package]
 name = "vmm"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Platform-agnostic pure-Lin microVM orchestrator freezing the HypervisorBackend DIP trait with GuestMemory, ELF64/raw boot loader, VirtIO MMIO v2 devices (Console/Blk/Net/Rng), and offline MockHypervisorBackend."
@@ -8,5 +8,5 @@ description_zh = "平台无关纯 Lin 微型虚拟机（microVM）编排器，�
 license = "Apache-2.0"
 
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
-net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }

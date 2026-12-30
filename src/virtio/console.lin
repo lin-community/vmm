@@ -91,36 +91,50 @@ def VirtioConsole {
 	/// Drains Queue 1 (TX) guest buffers into `txToHost`.
 	pub fun ProcessTx(var self, var guestMem: mem.GuestMemory) -> Unit ! backend.VmmError {
 		var q = self.transport.queues[1]
+		if !q.IsConfigured() {
+			return .Ok(.())
+		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(.())
+		}
 		var processed = false
-		for true {
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					var i: I64 = 0
-					for i < chain.descs.Len() {
-						let d = chain.descs[i]
-						if !d.IsWriteOnly() && d.len > 0u32 {
-							let n = d.len as I64
-							let tmp = List[U8].WithCapacity(n)
-							var j: I64 = 0
-							for j < n {
-								tmp.Push(0u8)
-								j += 1
-							}
-							try guestMem.ReadBytes(d.addr, tmp.AsSlice())
-							let room = CONSOLE_RING_CAP - self.txToHost.Len()
-							let take = if n < room { n } else { room }
-							if take > 0 {
-								self.txToHost.AppendSlice(tmp.AsSlice()[0..take])
-							}
-						}
-						i += 1
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		let chunkBuf: Array[U8, 512] = Array.Zero()
+		let chunkSlice = chunkBuf.AsSlice()
+		for q.nextAvail != availIdx {
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			var i: I64 = 0
+			for i < chain.count {
+				let d = descSlice[i]
+				if !d.IsWriteOnly() && d.len > 0u32 {
+					let n = d.len as I64
+					let room = CONSOLE_RING_CAP - self.txToHost.Len()
+					let take = if n < room { n } else { room }
+					var copied: I64 = 0
+					for copied < take {
+						let rem = take - copied
+						let step = if rem < 512 { rem } else { 512 }
+						try guestMem.ReadBytes(d.addr + copied as U64, chunkSlice[0..step])
+						self.txToHost.AppendSlice(chunkSlice[0..step])
+						copied += step
 					}
-					try q.PushUsed(var guestMem, chain.headIdx, 0u32)
-					processed = true
+					// Validate remaining bytes in guest memory even if ring is full.
+					if take < n {
+						var skip = take
+						for skip < n {
+							let rem = n - skip
+							let step = if rem < 512 { rem } else { 512 }
+							try guestMem.ReadBytes(d.addr + skip as U64, chunkSlice[0..step])
+							skip += step
+						}
+					}
 				}
+				i += 1
 			}
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, 0u32)
+			processed = true
 		}
 		self.transport.queues[1] = q
 		if processed {
@@ -135,39 +149,41 @@ def VirtioConsole {
 			return .Ok(.())
 		}
 		var q = self.transport.queues[0]
+		if !q.IsConfigured() {
+			return .Ok(.())
+		}
+		let availIdx = try guestMem.ReadU16Le(q.availAddr + 2u64)
+		if availIdx == q.nextAvail {
+			return .Ok(.())
+		}
 		var processed = false
-		for self.rxFromHost.Len() > 0 {
-			let nextOpt = try q.PopAvailChain(guestMem)
-			match nextOpt {
-				.None => break
-				.Some(chain) => {
-					var writtenTotal: U32 = 0u32
-					var i: I64 = 0
-					for i < chain.descs.Len() && self.rxFromHost.Len() > 0 {
-						let d = chain.descs[i]
-						if d.IsWriteOnly() && d.len > 0u32 {
-							let cap = d.len as I64
-							let take = if self.rxFromHost.Len() < cap {
-								self.rxFromHost.Len()
-							} else {
-								cap
-							}
-							try guestMem.WriteBytes(d.addr, self.rxFromHost.AsSlice()[0..take])
-							// Shift remaining host RX bytes.
-							let remLen = self.rxFromHost.Len() - take
-							let rem = List[U8].WithCapacity(remLen)
-							if remLen > 0 {
-								rem.AppendSlice(self.rxFromHost.AsSlice()[take..self.rxFromHost.Len()])
-							}
-							self.rxFromHost = rem
-							writtenTotal += take as U32
-						}
-						i += 1
+		let descs: Array[VringDesc, 32] = Array.Zero()
+		let descSlice = descs.AsSlice()
+		for self.rxFromHost.Len() > 0 && q.nextAvail != availIdx {
+			let chain = try q.PopAvailChainKnown(guestMem, descSlice)
+			var writtenTotal: U32 = 0u32
+			var i: I64 = 0
+			for i < chain.count && self.rxFromHost.Len() > 0 {
+				let d = descSlice[i]
+				if d.IsWriteOnly() && d.len > 0u32 {
+					let cap = d.len as I64
+					let curLen = self.rxFromHost.Len()
+					let take = if curLen < cap { curLen } else { cap }
+					try guestMem.WriteBytes(d.addr, self.rxFromHost.AsSlice()[0..take])
+					let remLen = curLen - take
+					if remLen == 0 {
+						self.rxFromHost.Clear()
+					} else {
+						let rem = List[U8].WithCapacity(remLen)
+						rem.AppendSlice(self.rxFromHost.AsSlice()[take..curLen])
+						self.rxFromHost = rem
 					}
-					try q.PushUsed(var guestMem, chain.headIdx, writtenTotal)
-					processed = true
+					writtenTotal += take as U32
 				}
+				i += 1
 			}
+			try q.PushUsedConfigured(var guestMem, chain.headIdx, writtenTotal)
+			processed = true
 		}
 		self.transport.queues[0] = q
 		if processed {

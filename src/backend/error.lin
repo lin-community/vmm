@@ -71,6 +71,8 @@ pub fun NewVmmError(kind: VmmErrorKind, message: String) -> VmmError {
 }
 
 /// Overflow-safe unsigned range check: verifies `[offset .. offset + len)` fits inside `[0 .. total)`.
+@Inline
+@NoGC
 pub fun RangeWithinU64(total: U64, offset: U64, len: U64) -> Bool {
 	if offset > total {
 		return false
@@ -79,6 +81,8 @@ pub fun RangeWithinU64(total: U64, offset: U64, len: U64) -> Bool {
 }
 
 /// Overflow-safe signed slice range check: verifies `[offset .. offset + len)` fits in `[0 .. total)`.
+@Inline
+@NoGC
 pub fun RangeWithinI64(total: I64, offset: I64, len: I64) -> Bool {
 	if offset < 0 || len < 0 || offset > total {
 		return false
@@ -87,17 +91,23 @@ pub fun RangeWithinI64(total: I64, offset: I64, len: I64) -> Bool {
 }
 
 /// Reads a little-endian `U16` from `buf` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun ReadU16Le(buf: Slice[U8], off: I64) -> U16 {
 	(buf[off] as U16) | ((buf[off + 1] as U16) << 8u16)
 }
 
 /// Reads a little-endian `U32` from `buf` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun ReadU32Le(buf: Slice[U8], off: I64) -> U32 {
 	(buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32) |
 		((buf[off + 3] as U32) << 24u32)
 }
 
 /// Reads a little-endian `U64` from `buf` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun ReadU64Le(buf: Slice[U8], off: I64) -> U64 {
 	let lo = ReadU32Le(buf, off) as U64
 	let hi = ReadU32Le(buf, off + 4) as U64
@@ -105,12 +115,16 @@ pub fun ReadU64Le(buf: Slice[U8], off: I64) -> U64 {
 }
 
 /// Writes a little-endian `U16` into `dst` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun WriteU16Le(dst: Slice[U8], off: I64, v: U16) {
 	dst[off] = (v & 0xFFu16) as U8
 	dst[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
 }
 
 /// Writes a little-endian `U32` into `dst` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun WriteU32Le(dst: Slice[U8], off: I64, v: U32) {
 	dst[off] = (v & 0xFFu32) as U8
 	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
@@ -119,6 +133,8 @@ pub fun WriteU32Le(dst: Slice[U8], off: I64, v: U32) {
 }
 
 /// Writes a little-endian `U64` into `dst` at `off` (caller ensures bounds).
+@Inline
+@NoGC
 pub fun WriteU64Le(dst: Slice[U8], off: I64, v: U64) {
 	WriteU32Le(dst, off, (v & 0xFFFF_FFFFu64) as U32)
 	WriteU32Le(dst, off + 4, ((v >> 32u64) & 0xFFFF_FFFFu64) as U32)

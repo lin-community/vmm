@@ -2,7 +2,78 @@
 //! GPA regions, overflow-safe bounds-checked reads/writes, read-only enforcement, and
 //! 4 KiB page-granular dirty-page tracking with zero OOB panics.
 
+import core.simd
 import vmm.backend
+
+@Inline
+@NoGC
+fun CopyToSliceSimd(dst: Slice[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I64) {
+	var i: I64 = 0
+	for n - i >= 16 {
+		let v = simd.U8x16.LoadSlice(src, srcOff + i)
+		let d = dstOff + i
+		dst[d + 15] = v.lanes[15]
+		dst[d] = v.lanes[0]
+		dst[d + 1] = v.lanes[1]
+		dst[d + 2] = v.lanes[2]
+		dst[d + 3] = v.lanes[3]
+		dst[d + 4] = v.lanes[4]
+		dst[d + 5] = v.lanes[5]
+		dst[d + 6] = v.lanes[6]
+		dst[d + 7] = v.lanes[7]
+		dst[d + 8] = v.lanes[8]
+		dst[d + 9] = v.lanes[9]
+		dst[d + 10] = v.lanes[10]
+		dst[d + 11] = v.lanes[11]
+		dst[d + 12] = v.lanes[12]
+		dst[d + 13] = v.lanes[13]
+		dst[d + 14] = v.lanes[14]
+		i += 16
+	}
+	for i < n {
+		dst[dstOff + i] = src[srcOff + i]
+		i += 1
+	}
+}
+
+@Inline
+@NoGC
+fun CopyToListSimd(dst: List[U8], dstOff: I64, src: Slice[U8], n: I64) {
+	var i: I64 = 0
+	for n - i >= 32 {
+		simd.U8x32.LoadSlice(src, i).StoreList(dst, dstOff + i)
+		i += 32
+	}
+	if n - i >= 16 {
+		simd.U8x16.LoadSlice(src, i).StoreList(dst, dstOff + i)
+		i += 16
+	}
+	let dstSlice = dst.AsSlice()
+	for i < n {
+		dstSlice[dstOff + i] = src[i]
+		i += 1
+	}
+}
+
+@Inline
+@NoGC
+fun ZeroListSimd(dst: List[U8], dstOff: I64, n: I64) {
+	let z32 = simd.U8x32.Zero()
+	var i: I64 = 0
+	for n - i >= 32 {
+		z32.StoreList(dst, dstOff + i)
+		i += 32
+	}
+	if n - i >= 16 {
+		z32.lo.StoreList(dst, dstOff + i)
+		i += 16
+	}
+	let dstSlice = dst.AsSlice()
+	for i < n {
+		dstSlice[dstOff + i] = 0u8
+		i += 1
+	}
+}
 
 /// Standard guest physical page size used for dirty-page bitmap tracking (4 KiB).
 pub const GUEST_PAGE_SIZE: U64 = 4096u64
@@ -167,9 +238,18 @@ def GuestMemory {
 		.Ok(.())
 	}
 
+	@Inline
 	fun FindRegionForRange(self, gpa: U64, len: U64) -> I64 {
+		let count = self.regions.Len()
+		if count == 1 {
+			let r0 = self.regions[0]
+			if gpa >= r0.startGpa && backend.RangeWithinU64(r0.size, gpa - r0.startGpa, len) {
+				return 0
+			}
+			return -1
+		}
 		var i: I64 = 0
-		for i < self.regions.Len() {
+		for i < count {
 			let r = self.regions[i]
 			if gpa >= r.startGpa && backend.RangeWithinU64(r.size, gpa - r.startGpa, len) {
 				return i
@@ -179,23 +259,39 @@ def GuestMemory {
 		-1
 	}
 
+	@Inline
 	fun MarkDirtyRange(var self, regionIdx: I64, relOff: U64, len: U64) {
-		if len == 0u64 || !self.regions[regionIdx].flags.logDirty {
+		var reg = self.regions[regionIdx]
+		if len == 0u64 || !reg.flags.logDirty {
 			return
 		}
-		let firstPage = (relOff / GUEST_PAGE_SIZE) as I64
-		let lastPage = ((relOff + len - 1u64) / GUEST_PAGE_SIZE) as I64
+		let dirty = reg.dirtyPages.AsSlice()
+		let dirtyLen = dirty.Len()
+		let firstPage = (relOff >> 12u64) as I64
+		let lastPage = ((relOff + len - 1u64) >> 12u64) as I64
+		if firstPage == lastPage {
+			if firstPage < dirtyLen && !dirty[firstPage] {
+				dirty[firstPage] = true
+				reg.dirtyCount += 1
+				self.regions[regionIdx] = reg
+			}
+			return
+		}
 		var p = firstPage
 		var added: I64 = 0
-		for p <= lastPage && p < self.regions[regionIdx].dirtyPages.Len() {
-			if !self.regions[regionIdx].dirtyPages[p] {
-				self.regions[regionIdx].dirtyPages[p] = true
+		let endPage = if lastPage < dirtyLen {
+			lastPage
+		} else {
+			dirtyLen - 1
+		}
+		for p <= endPage {
+			if !dirty[p] {
+				dirty[p] = true
 				added += 1
 			}
 			p += 1
 		}
 		if added > 0 {
-			var reg = self.regions[regionIdx]
 			reg.dirtyCount += added
 			self.regions[regionIdx] = reg
 		}
@@ -216,11 +312,7 @@ def GuestMemory {
 			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
 		}
 		let off = (gpa - r.startGpa) as I64
-		var i: I64 = 0
-		for i < n {
-			dst[i] = r.backing[off + i]
-			i += 1
-		}
+		CopyToSliceSimd(dst, 0, r.backing.AsSlice(), off, n)
 		.Ok(.())
 	}
 
@@ -240,11 +332,7 @@ def GuestMemory {
 		}
 		let relOff = gpa - r.startGpa
 		let off = relOff as I64
-		var i: I64 = 0
-		for i < n {
-			self.regions[rIdx].backing[off + i] = src[i]
-			i += 1
-		}
+		CopyToListSimd(r.backing, off, src, n)
 		self.MarkDirtyRange(rIdx, relOff, n as U64)
 		.Ok(.())
 	}
@@ -264,62 +352,117 @@ def GuestMemory {
 		}
 		let relOff = gpa - r.startGpa
 		let off = relOff as I64
-		let n = len as I64
-		var i: I64 = 0
-		for i < n {
-			self.regions[rIdx].backing[off + i] = 0u8
-			i += 1
-		}
+		ZeroListSimd(r.backing, off, len as I64)
 		self.MarkDirtyRange(rIdx, relOff, len)
 		.Ok(.())
 	}
 
 	pub fun ReadU8(self, gpa: U64) -> U8 ! backend.VmmError {
-		let b: Array[U8, 1] = Array.Zero()
-		try self.ReadBytes(gpa, b.AsSlice())
-		.Ok(b[0])
+		let rIdx = self.FindRegionForRange(gpa, 1u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical read out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.read {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
+		}
+		.Ok(r.backing[(gpa - r.startGpa) as I64])
 	}
 
 	pub fun ReadU16Le(self, gpa: U64) -> U16 ! backend.VmmError {
-		let b: Array[U8, 2] = Array.Zero()
-		try self.ReadBytes(gpa, b.AsSlice())
-		.Ok(backend.ReadU16Le(b.AsSlice(), 0))
+		let rIdx = self.FindRegionForRange(gpa, 2u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical read out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.read {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
+		}
+		.Ok(backend.ReadU16Le(r.backing.AsSlice(), (gpa - r.startGpa) as I64))
 	}
 
 	pub fun ReadU32Le(self, gpa: U64) -> U32 ! backend.VmmError {
-		let b: Array[U8, 4] = Array.Zero()
-		try self.ReadBytes(gpa, b.AsSlice())
-		.Ok(backend.ReadU32Le(b.AsSlice(), 0))
+		let rIdx = self.FindRegionForRange(gpa, 4u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical read out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.read {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
+		}
+		.Ok(backend.ReadU32Le(r.backing.AsSlice(), (gpa - r.startGpa) as I64))
 	}
 
 	pub fun ReadU64Le(self, gpa: U64) -> U64 ! backend.VmmError {
-		let b: Array[U8, 8] = Array.Zero()
-		try self.ReadBytes(gpa, b.AsSlice())
-		.Ok(backend.ReadU64Le(b.AsSlice(), 0))
+		let rIdx = self.FindRegionForRange(gpa, 8u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical read out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.read {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: guest region not readable"))
+		}
+		.Ok(backend.ReadU64Le(r.backing.AsSlice(), (gpa - r.startGpa) as I64))
 	}
 
 	pub fun WriteU8(var self, gpa: U64, v: U8) -> Unit ! backend.VmmError {
-		var b: Array[U8, 1] = Array.Zero()
-		b[0] = v
-		self.WriteBytes(gpa, b.AsSlice())
+		let rIdx = self.FindRegionForRange(gpa, 1u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical write out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write to read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		r.backing.AsSlice()[relOff as I64] = v
+		self.MarkDirtyRange(rIdx, relOff, 1u64)
+		.Ok(.())
 	}
 
 	pub fun WriteU16Le(var self, gpa: U64, v: U16) -> Unit ! backend.VmmError {
-		let b: Array[U8, 2] = Array.Zero()
-		backend.WriteU16Le(b.AsSlice(), 0, v)
-		self.WriteBytes(gpa, b.AsSlice())
+		let rIdx = self.FindRegionForRange(gpa, 2u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical write out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write to read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		backend.WriteU16Le(r.backing.AsSlice(), relOff as I64, v)
+		self.MarkDirtyRange(rIdx, relOff, 2u64)
+		.Ok(.())
 	}
 
 	pub fun WriteU32Le(var self, gpa: U64, v: U32) -> Unit ! backend.VmmError {
-		let b: Array[U8, 4] = Array.Zero()
-		backend.WriteU32Le(b.AsSlice(), 0, v)
-		self.WriteBytes(gpa, b.AsSlice())
+		let rIdx = self.FindRegionForRange(gpa, 4u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical write out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write to read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		backend.WriteU32Le(r.backing.AsSlice(), relOff as I64, v)
+		self.MarkDirtyRange(rIdx, relOff, 4u64)
+		.Ok(.())
 	}
 
 	pub fun WriteU64Le(var self, gpa: U64, v: U64) -> Unit ! backend.VmmError {
-		let b: Array[U8, 8] = Array.Zero()
-		backend.WriteU64Le(b.AsSlice(), 0, v)
-		self.WriteBytes(gpa, b.AsSlice())
+		let rIdx = self.FindRegionForRange(gpa, 8u64)
+		if rIdx < 0 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest physical write out of bounds"))
+		}
+		let r = self.regions[rIdx]
+		if !r.flags.write {
+			return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write to read-only guest region"))
+		}
+		let relOff = gpa - r.startGpa
+		backend.WriteU64Le(r.backing.AsSlice(), relOff as I64, v)
+		self.MarkDirtyRange(rIdx, relOff, 8u64)
+		.Ok(.())
 	}
 
 	/// Returns total dirty 4 KiB pages across all guest regions.

@@ -49,19 +49,18 @@ def[D, N] MmioBus[D, N] where D: fs_bare.BlockDevice, N: net_bare.NetDevice {
 	pub fun HandleRead(var self, gpa: U64, accessSize: U8) -> U64 {
 		_ = accessSize
 		self.mmioReadCount += 1u64
-		if gpa >= CONSOLE_MMIO_BASE && gpa < CONSOLE_MMIO_BASE + MMIO_SLOT_SIZE {
-			return self.console.ReadMmio(gpa - CONSOLE_MMIO_BASE) as U64
+		if gpa < DEFAULT_MMIO_BASE || gpa >= DEFAULT_MMIO_BASE + 4u64 * MMIO_SLOT_SIZE {
+			return 0u64
 		}
-		if gpa >= BLK_MMIO_BASE && gpa < BLK_MMIO_BASE + MMIO_SLOT_SIZE {
-			return self.blk.ReadMmio(gpa - BLK_MMIO_BASE) as U64
+		let rel = gpa - DEFAULT_MMIO_BASE
+		let off = rel & MMIO_SLOT_SIZE - 1u64
+		match rel >> 12u64 {
+			0u64 => self.console.ReadMmio(off) as U64
+			1u64 => self.blk.ReadMmio(off) as U64
+			2u64 => self.net.ReadMmio(off) as U64
+			3u64 => self.rng.ReadMmio(off) as U64
+			_ => 0u64
 		}
-		if gpa >= NET_MMIO_BASE && gpa < NET_MMIO_BASE + MMIO_SLOT_SIZE {
-			return self.net.ReadMmio(gpa - NET_MMIO_BASE) as U64
-		}
-		if gpa >= RNG_MMIO_BASE && gpa < RNG_MMIO_BASE + MMIO_SLOT_SIZE {
-			return self.rng.ReadMmio(gpa - RNG_MMIO_BASE) as U64
-		}
-		0u64
 	}
 
 	/// Dispatches a guest MMIO write at `gpa`, returning the IRQ line to assert if the device
@@ -75,34 +74,38 @@ def[D, N] MmioBus[D, N] where D: fs_bare.BlockDevice, N: net_bare.NetDevice {
 	) -> Option[U32] ! backend.VmmError {
 		_ = accessSize
 		self.mmioWriteCount += 1u64
+		if gpa < DEFAULT_MMIO_BASE || gpa >= DEFAULT_MMIO_BASE + 4u64 * MMIO_SLOT_SIZE {
+			return .Ok(.None)
+		}
 		let val32 = (value & 0xFFFF_FFFFu64) as U32
-		if gpa >= CONSOLE_MMIO_BASE && gpa < CONSOLE_MMIO_BASE + MMIO_SLOT_SIZE {
-			try self.console.WriteMmio(gpa - CONSOLE_MMIO_BASE, val32, var guestMem)
-			if self.console.HasPendingIrq() {
-				return .Ok(.Some(CONSOLE_IRQ))
+		let rel = gpa - DEFAULT_MMIO_BASE
+		let off = rel & MMIO_SLOT_SIZE - 1u64
+		match rel >> 12u64 {
+			0u64 => {
+				try self.console.WriteMmio(off, val32, var guestMem)
+				if self.console.HasPendingIrq() {
+					return .Ok(.Some(CONSOLE_IRQ))
+				}
 			}
-			return .Ok(.None)
-		}
-		if gpa >= BLK_MMIO_BASE && gpa < BLK_MMIO_BASE + MMIO_SLOT_SIZE {
-			try self.blk.WriteMmio(gpa - BLK_MMIO_BASE, val32, var guestMem)
-			if self.blk.HasPendingIrq() {
-				return .Ok(.Some(BLK_IRQ))
+			1u64 => {
+				try self.blk.WriteMmio(off, val32, var guestMem)
+				if self.blk.HasPendingIrq() {
+					return .Ok(.Some(BLK_IRQ))
+				}
 			}
-			return .Ok(.None)
-		}
-		if gpa >= NET_MMIO_BASE && gpa < NET_MMIO_BASE + MMIO_SLOT_SIZE {
-			try self.net.WriteMmio(gpa - NET_MMIO_BASE, val32, var guestMem)
-			if self.net.HasPendingIrq() {
-				return .Ok(.Some(NET_IRQ))
+			2u64 => {
+				try self.net.WriteMmio(off, val32, var guestMem)
+				if self.net.HasPendingIrq() {
+					return .Ok(.Some(NET_IRQ))
+				}
 			}
-			return .Ok(.None)
-		}
-		if gpa >= RNG_MMIO_BASE && gpa < RNG_MMIO_BASE + MMIO_SLOT_SIZE {
-			try self.rng.WriteMmio(gpa - RNG_MMIO_BASE, val32, var guestMem)
-			if self.rng.HasPendingIrq() {
-				return .Ok(.Some(RNG_IRQ))
+			3u64 => {
+				try self.rng.WriteMmio(off, val32, var guestMem)
+				if self.rng.HasPendingIrq() {
+					return .Ok(.Some(RNG_IRQ))
+				}
 			}
-			return .Ok(.None)
+			_ => {}
 		}
 		.Ok(.None)
 	}

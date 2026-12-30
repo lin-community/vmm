@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Platform-agnostic pure-Lin microVM orchestrator that freezes the `HypervisorBackend` DIP contract (consumed by `hvf`, `kvm`, and `oci-runtime`), featuring a strictly acyclic layered DAG architecture, `GuestMemory` with dirty-page tracking, an ELF64/raw-kernel boot loader, VirtIO MMIO v2 devices (`VirtioConsole`, `VirtioBlk`, `VirtioNet`, `VirtioRng`), and a complete offline `MockHypervisorBackend`. Requires Lin `>=0.22.0`.
+Platform-agnostic pure-Lin microVM orchestrator that freezes the `HypervisorBackend` DIP contract (consumed by `hvf`, `kvm`, and `oci-runtime`), featuring a strictly acyclic layered DAG architecture, `GuestMemory` with dirty-page tracking, an ELF64/raw-kernel boot loader, VirtIO MMIO v2 devices (`VirtioConsole`, `VirtioBlk`, `VirtioNet`, `VirtioRng`), and a complete offline `MockHypervisorBackend`. Requires Lin `>=0.22.0-rc.1`.
 
 ## Layered Acyclic DAG Architecture (`0` Import Cycles)
 
@@ -16,7 +16,7 @@ Layer 2 (devices): vmm.virtio ───────┐  (src/virtio/{mmio,consol
                      │               │
 Layer 1 (memory):  vmm.mem ──────────┘  (src/mem/guest_mem.lin)
                      │
-Layer 0 (leaf):    vmm.backend          (src/backend/{error,hypervisor}.lin)
+Layer 0 (leaf):    vmm.backend          (src/backend/{error,hypervisor,mock}.lin)
 ```
 
 - **Zero Duplication**: `VirtioBlk[D]` directly reuses `lin-community/fs-bare`'s `BlockDevice` DIP trait, and `VirtioNet[N]` directly reuses `lin-community/net-bare`'s `NetDevice` DIP trait.
@@ -53,9 +53,9 @@ pub trait HypervisorBackend {
 
 ```toml
 [dependencies]
-vmm = { pkg = "lin-community/vmm", version = ">=0.1.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
-net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+vmm = { pkg = "lin-community/vmm", version = "^0.1.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
 ```
 
 ```lin
@@ -84,21 +84,24 @@ fun BootMicroVm(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 --time 150ms .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`lin 0.22.0-rc.1`, pure Lin, `0 unsafe`, `0` FFI):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchVmmGuestMemRw4K` | `8.7 us` | `8.7 us` | `901.2 MB/s` | `0 B` | `0` |
-| `BenchVmmVirtioBlkRead512` | `47.9 us` | `47.9 us` | `10.2 MB/s` | `4.7 KB` | `6` |
-| `BenchVmmElf64Load` | `4.4 us` | `4.4 us` | `894.8 MB/s` | `0 B` | `0` |
+| Benchmark | `0.1.0` Median | `0.1.1` Median | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchVmmGuestMemRw4K` | `6.4 us` (`1.19 GB/s`) | `2.4 us` | **2.67×** | `3.20 GB/s` | `0 B` | `0` |
+| `BenchVmmVirtioBlkRead512` | `46.5 us` (`4.8 KB`, `6 allocs`) | `2.7 us` | **17.2×** | `183.6 MB/s` | `0 B` | `0` |
+| `BenchVmmElf64Load` | `3.8 us` (`1020.5 MB/s`) | `944.3 ns` | **4.02×** | `4.04 GB/s` | `0 B` | `0` |
+| `BenchVmmVirtioNetTx64` | — | `656.1 ns` | — | `93.0 MB/s` | `0 B` | `0` |
 
 ## Cross-Target Verification
 
-Passes `lin check --deny-warnings` (`0` warnings) across:
-- `native --include-tests`
+Passes `lin check --deny-warnings --include-tests` (`0` warnings) across all 6 targets, plus `lin test --no-cache` and `lin test --no-cache --race`:
+- `native`
 - `--target x86_64-linux`
 - `--target aarch64-linux`
+- `--target x86_64-windows`
 - `--target wasm32-wasi`
+- `--target js-none`
 
 ## License
 

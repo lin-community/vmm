@@ -78,13 +78,22 @@ pub struct VringDesc {
 }
 
 def VringDesc {
+	@Inline
+	@NoGC
 	pub fun IsWriteOnly(self) -> Bool {
 		(self.flags & VRING_DESC_F_WRITE) != 0u16
 	}
 
+	@Inline
+	@NoGC
 	pub fun HasNext(self) -> Bool {
 		(self.flags & VRING_DESC_F_NEXT) != 0u16
 	}
+}
+
+struct PoppedChain {
+	headIdx: U16
+	count: I64
 }
 
 /// Complete validated descriptor chain popped from a split virtqueue's available ring.
@@ -130,6 +139,8 @@ def VirtQueue {
 	}
 
 	/// Validates that the queue is ready and has a power-of-two size within `maxSize`.
+	@Inline
+	@NoGC
 	pub fun IsConfigured(self) -> Bool {
 		if !self.ready || self.size == 0u32 || self.size > self.maxSize {
 			return false
@@ -138,6 +149,46 @@ def VirtQueue {
 			return false
 		}
 		self.descAddr != 0u64 && self.availAddr != 0u64 && self.usedAddr != 0u64
+	}
+
+	/// Pops the next available descriptor chain when caller already verified `IsConfigured()`
+	/// and `self.nextAvail != availIdx`.
+	fun PopAvailChainKnown(
+		var self,
+		guestMem: mem.GuestMemory,
+		outDescs: Slice[VringDesc],
+	) -> PoppedChain ! backend.VmmError {
+		let ringSlot = (self.nextAvail as U64) & self.size as U64 - 1u64
+		let headIdx = try guestMem.ReadU16Le(self.availAddr + 4u64 + ringSlot * 2u64)
+		if headIdx as U32 >= self.size {
+			return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: avail head descriptor index out of range"))
+		}
+
+		let descBuf: Array[U8, 16] = Array.Zero()
+		let descSlice = descBuf.AsSlice()
+		var cur = headIdx
+		var steps: I64 = 0
+		for steps < MAX_DESC_CHAIN_LEN {
+			if cur as U32 >= self.size {
+				return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain index out of range"))
+			}
+			let dOff = self.descAddr + cur as U64 * 16u64
+			try guestMem.ReadBytes(dOff, descSlice)
+			let desc = VringDesc{
+				addr: backend.ReadU64Le(descSlice, 0)
+				len: backend.ReadU32Le(descSlice, 8)
+				flags: backend.ReadU16Le(descSlice, 12)
+				next: backend.ReadU16Le(descSlice, 14)
+			}
+			outDescs[steps] = desc
+			steps += 1
+			if !desc.HasNext() {
+				self.nextAvail = self.nextAvail + 1u16
+				return .Ok(PoppedChain{ headIdx: headIdx; count: steps })
+			}
+			cur = desc.next
+		}
+		.Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain exceeded MAX_DESC_CHAIN_LEN (possible cycle)"))
 	}
 
 	/// Pops the next available descriptor chain from guest RAM, or returns `.None` if caught up.
@@ -150,13 +201,15 @@ def VirtQueue {
 		if availIdx == self.nextAvail {
 			return .Ok(.None)
 		}
-		let ringSlot = self.nextAvail as U64 % self.size as U64
+		let ringSlot = (self.nextAvail as U64) & self.size as U64 - 1u64
 		let headIdx = try guestMem.ReadU16Le(self.availAddr + 4u64 + ringSlot * 2u64)
 		if headIdx as U32 >= self.size {
 			return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: avail head descriptor index out of range"))
 		}
 
-		let chain: List[VringDesc] = []
+		let chain = List[VringDesc].WithCapacity(4)
+		let descBuf: Array[U8, 16] = Array.Zero()
+		let descSlice = descBuf.AsSlice()
 		var cur = headIdx
 		var steps: I64 = 0
 		for steps < MAX_DESC_CHAIN_LEN {
@@ -164,15 +217,12 @@ def VirtQueue {
 				return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain index out of range"))
 			}
 			let dOff = self.descAddr + cur as U64 * 16u64
-			let addr = try guestMem.ReadU64Le(dOff)
-			let len = try guestMem.ReadU32Le(dOff + 8u64)
-			let flags = try guestMem.ReadU16Le(dOff + 12u64)
-			let next = try guestMem.ReadU16Le(dOff + 14u64)
+			try guestMem.ReadBytes(dOff, descSlice)
 			let desc = VringDesc{
-				addr: addr
-				len: len
-				flags: flags
-				next: next
+				addr: backend.ReadU64Le(descSlice, 0)
+				len: backend.ReadU32Le(descSlice, 8)
+				flags: backend.ReadU16Le(descSlice, 12)
+				next: backend.ReadU16Le(descSlice, 14)
 			}
 			chain.Push(desc)
 			steps += 1
@@ -180,9 +230,25 @@ def VirtQueue {
 				self.nextAvail = self.nextAvail + 1u16
 				return .Ok(.Some(DescChain{ headIdx: headIdx; descs: chain }))
 			}
-			cur = next
+			cur = desc.next
 		}
 		.Err(backend.NewVmmError(.DeviceError, "vmm.virtio: descriptor chain exceeded MAX_DESC_CHAIN_LEN (possible cycle)"))
+	}
+
+	/// Publishes a completed descriptor chain into a queue already verified configured.
+	fun PushUsedConfigured(
+		var self,
+		var guestMem: mem.GuestMemory,
+		headIdx: U16,
+		bytesWritten: U32,
+	) -> Unit ! backend.VmmError {
+		let slot = (self.nextUsed as U64) & self.size as U64 - 1u64
+		let elemAddr = self.usedAddr + 4u64 + slot * 8u64
+		let packed = (headIdx as U64) | ((bytesWritten as U64) << 32u64)
+		try guestMem.WriteU64Le(elemAddr, packed)
+		self.nextUsed = self.nextUsed + 1u16
+		try guestMem.WriteU16Le(self.usedAddr + 2u64, self.nextUsed)
+		.Ok(.())
 	}
 
 	/// Publishes a completed descriptor chain into the guest's Used Ring.
@@ -195,13 +261,7 @@ def VirtQueue {
 		if !self.IsConfigured() {
 			return .Err(backend.NewVmmError(.DeviceError, "vmm.virtio: PushUsed on unconfigured queue"))
 		}
-		let slot = self.nextUsed as U64 % self.size as U64
-		let elemAddr = self.usedAddr + 4u64 + slot * 8u64
-		try guestMem.WriteU32Le(elemAddr, headIdx as U32)
-		try guestMem.WriteU32Le(elemAddr + 4u64, bytesWritten)
-		self.nextUsed = self.nextUsed + 1u16
-		try guestMem.WriteU16Le(self.usedAddr + 2u64, self.nextUsed)
-		.Ok(.())
+		self.PushUsedConfigured(var guestMem, headIdx, bytesWritten)
 	}
 }
 
@@ -259,17 +319,27 @@ def MmioTransport {
 	}
 
 	/// Raises the used-ring interrupt status bit.
+	@Inline
+	@NoGC
 	pub fun RaiseUsedIrq(var self) {
 		self.interruptStatus = self.interruptStatus | IRQ_USED_RING
 	}
 
 	/// Returns true when any unacknowledged interrupt bit is pending.
+	@Inline
+	@NoGC
 	pub fun HasPendingIrq(self) -> Bool {
 		self.interruptStatus != 0u32
 	}
 
 	/// Reads a standard VirtIO MMIO v2 transport register (`offset < 0x100`).
 	pub fun ReadCommonReg(self, offset: U64) -> U32 {
+		if offset == REG_INTERRUPT_STATUS {
+			return self.interruptStatus
+		}
+		if offset == REG_STATUS {
+			return self.status
+		}
 		if offset == REG_MAGIC_VALUE {
 			return VIRTIO_MMIO_MAGIC
 		}
@@ -305,12 +375,6 @@ def MmioTransport {
 			}
 			return 0u32
 		}
-		if offset == REG_INTERRUPT_STATUS {
-			return self.interruptStatus
-		}
-		if offset == REG_STATUS {
-			return self.status
-		}
 		if offset == REG_CONFIG_GENERATION {
 			return self.configGen
 		}
@@ -320,19 +384,18 @@ def MmioTransport {
 	/// Writes a standard VirtIO MMIO v2 transport register (`offset < 0x100`).
 	/// Returns `.Some(queueIdx)` when the guest writes `REG_QUEUE_NOTIFY` to kick a queue.
 	pub fun WriteCommonReg(var self, offset: U64, val: U32) -> Option[U32] {
-		if offset == REG_DEVICE_FEATURES_SEL {
-			self.deviceFeaturesSel = val
+		if offset == REG_QUEUE_NOTIFY {
+			return .Some(val)
+		}
+		if offset == REG_INTERRUPT_ACK {
+			self.interruptStatus = self.interruptStatus & ~val
 			return .None
 		}
-		if offset == REG_DRIVER_FEATURES_SEL {
-			self.driverFeaturesSel = val
-			return .None
-		}
-		if offset == REG_DRIVER_FEATURES {
-			if self.driverFeaturesSel == 0u32 {
-				self.driverFeatures = (self.driverFeatures & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
-			} else if self.driverFeaturesSel == 1u32 {
-				self.driverFeatures = (self.driverFeatures & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
+		if offset == REG_STATUS {
+			if val == 0u32 {
+				self.Reset()
+			} else {
+				self.status = val
 			}
 			return .None
 		}
@@ -412,20 +475,21 @@ def MmioTransport {
 			}
 			return .None
 		}
-		if offset == REG_INTERRUPT_ACK {
-			self.interruptStatus = self.interruptStatus & ~val
+		if offset == REG_DEVICE_FEATURES_SEL {
+			self.deviceFeaturesSel = val
 			return .None
 		}
-		if offset == REG_STATUS {
-			if val == 0u32 {
-				self.Reset()
-			} else {
-				self.status = val
+		if offset == REG_DRIVER_FEATURES_SEL {
+			self.driverFeaturesSel = val
+			return .None
+		}
+		if offset == REG_DRIVER_FEATURES {
+			if self.driverFeaturesSel == 0u32 {
+				self.driverFeatures = (self.driverFeatures & 0xFFFF_FFFF_0000_0000u64) | (val as U64)
+			} else if self.driverFeaturesSel == 1u32 {
+				self.driverFeatures = (self.driverFeatures & 0x0000_0000_FFFF_FFFFu64) | ((val as U64) << 32u64)
 			}
 			return .None
-		}
-		if offset == REG_QUEUE_NOTIFY {
-			return .Some(val)
 		}
 		.None
 	}
