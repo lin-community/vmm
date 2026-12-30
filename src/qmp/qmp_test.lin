@@ -1,0 +1,191 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+import vmm.backend
+
+fun MustOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestQmpGreetingAndCommandEncoding(t: ^testing.Test) {
+	let banner = #"{"QMP":{"version":{"qemu":{"micro":2,"minor":1,"major":9},"package":"qemu-9.1.2"},"capabilities":["oob"]}}"#
+	let g = MustOk(ParseQmpGreeting(banner))
+	t.Equal(g.major, 9)
+	t.Equal(g.minor, 1)
+	t.Equal(g.micro, 2)
+	t.Equal(g.package, "qemu-9.1.2")
+	t.Equal(g.ToString(), "9.1.2")
+	t.Equal(g.HasCapability("oob"), true)
+	t.Equal(g.HasCapability("unknown"), false)
+
+	t.Equal(MustOk(EncodeQmpCommand(.QmpCapabilities)), #"{"execute":"qmp_capabilities"}"#)
+	t.Equal(MustOk(EncodeQmpCommand(.Stop)), #"{"execute":"stop"}"#)
+	t.Equal(MustOk(EncodeQmpCommand(.Cont)), #"{"execute":"cont"}"#)
+	t.Equal(MustOk(EncodeQmpCommand(.QueryStatus)), #"{"execute":"query-status"}"#)
+	t.Equal(MustOk(EncodeQmpCommand(.QueryCpusFast)), #"{"execute":"query-cpus-fast"}"#)
+	t.Equal(MustOk(EncodeQmpCommand(.Quit)), #"{"execute":"quit"}"#)
+
+	let saveWire = MustOk(EncodeQmpCommand(.SaveVm("snap_01.gold")))
+	let saveVal = MustOk(json.Parse(saveWire))
+	t.Equal(saveVal.GetStr("execute") ?? "", "human-monitor-command")
+	let saveArgs = saveVal.Get("arguments")
+	match saveArgs {
+		.Some(a) => t.Equal(a.GetStr("command-line") ?? "", "savevm snap_01.gold")
+		.None => panic "missing arguments"
+	}
+
+	let loadWire = MustOk(EncodeQmpCommand(.LoadVm("snap_01.gold")))
+	t.Equal(loadWire.Contains("loadvm snap_01.gold"), true)
+	let delWire = MustOk(EncodeQmpCommand(.DelVm("snap_01.gold")))
+	t.Equal(delWire.Contains("delvm snap_01.gold"), true)
+
+	let dumpWire = MustOk(EncodeQmpCommand(.Screendump("frame_01.ppm")))
+	let dumpVal = MustOk(json.Parse(dumpWire))
+	t.Equal(dumpVal.GetStr("execute") ?? "", "screendump")
+
+	// Reject HMP injection and malformed greeting.
+	match EncodeQmpCommand(.SaveVm("bad; quit")) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected HMP injection rejection"
+	}
+	match EncodeQmpCommand(.Screendump("")) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected empty screendump path rejection"
+	}
+	match ParseQmpGreeting(#"{"not_qmp":true}"#) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected invalid greeting rejection"
+	}
+}
+
+@Test
+fun TestQmpSessionStateMachineLifecycle(t: ^testing.Test) {
+	var sess = QmpSession.New()
+	t.Equal(sess.state, QmpSessionState.AwaitingGreeting)
+
+	// Cannot issue command before greeting.
+	match sess.BeginCommand(.QmpCapabilities) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidState)
+		.Ok(_) => panic "expected InvalidState before greeting"
+	}
+
+	let banner = #"{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0},"package":""},"capabilities":[]}}"#
+	_ = MustOk(sess.OnGreeting(banner))
+	t.Equal(sess.state, QmpSessionState.Negotiating)
+	t.Equal(sess.negotiated, false)
+
+	// Cannot issue stop before qmp_capabilities.
+	match sess.BeginCommand(.Stop) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidState)
+		.Ok(_) => panic "expected InvalidState before capabilities negotiation"
+	}
+
+	// Negotiate capabilities.
+	_ = MustOk(sess.BeginCommand(.QmpCapabilities))
+	let capResp = MustOk(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(capResp.IsReturn(), true)
+	t.Equal(sess.state, QmpSessionState.Ready)
+	t.Equal(sess.negotiated, true)
+
+	// Standby (stop) -> STOP event + return.
+	_ = MustOk(sess.BeginCommand(.Stop))
+	let evStop = MustOk(sess.OnResponse(#"{"event":"STOP","timestamp":{"seconds":1,"microseconds":0}}"#))
+	t.Equal(evStop.IsEvent(), true)
+	t.Equal(sess.eventsReceived, 1u64)
+	_ = MustOk(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(sess.running, false)
+	t.Equal(sess.statusText, "paused")
+
+	// Wake (cont) -> return + query-status.
+	_ = MustOk(sess.BeginCommand(.Cont))
+	_ = MustOk(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(sess.running, true)
+	t.Equal(sess.statusText, "running")
+
+	// query-status & query-cpus-fast parsing.
+	_ = MustOk(sess.BeginCommand(.QueryStatus))
+	let stResp = MustOk(sess.OnResponse(#"{"return":{"running":true,"singlestep":false,"status":"running"}}"#))
+	let st = MustOk(stResp.ParseStatus())
+	t.Equal(st.running, true)
+	t.Equal(st.singlestep, false)
+	t.Equal(st.status, "running")
+
+	_ = MustOk(sess.BeginCommand(.QueryCpusFast))
+	let cpuResp = MustOk(sess.OnResponse(#"{"return":[{"cpu-index":0},{"cpu-index":1}]}"#))
+	t.Equal(MustOk(cpuResp.ParseCpuCount()), 2)
+
+	// QMP error does not crash session and clears pending command.
+	_ = MustOk(sess.BeginCommand(.LoadVm("missing")))
+	let errResp = MustOk(sess.OnResponse(#"{"error":{"class":"GenericError","desc":"snapshot not found"}}"#))
+	t.Equal(errResp.IsError(), true)
+
+	// Quit closes session cleanly.
+	_ = MustOk(sess.BeginCommand(.Quit))
+	_ = MustOk(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(sess.state, QmpSessionState.Closed)
+	t.Equal(sess.commandsSent, 7u64)
+	match sess.BeginCommand(.QueryStatus) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidState)
+		.Ok(_) => panic "expected InvalidState after quit"
+	}
+}
+
+@Test
+fun TestIcountLedgerRecordCompareAndJsonRoundTrip(t: ^testing.Test) {
+	var golden = IcountLedger.New()
+	MustOk(golden.Record(1u64, 1000u64, "aabbccdd11223344"))
+	MustOk(golden.Record(2u64, 2500u64, "5566778899aabbcc"))
+	MustOk(golden.Record(3u64, 4096u64, "deadbeefcafebabe"))
+	t.Equal(golden.Len(), 3)
+
+	// Non-monotonic step / icount / empty digest rejected.
+	match golden.Record(3u64, 5000u64, "1111") {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected non-increasing step rejection"
+	}
+	match golden.Record(4u64, 4000u64, "1111") {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected decreasing icount rejection"
+	}
+	match golden.Record(4u64, 5000u64, "") {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected empty digest rejection"
+	}
+
+	// JSON encode/decode round-trip and exact match.
+	let encoded = golden.EncodeJson()
+	let decoded = MustOk(IcountLedger.DecodeJson(encoded))
+	t.Equal(golden.Compare(decoded), IcountOutcome.Matched)
+	t.Equal(golden.Compare(decoded).IsMatched(), true)
+
+	// Divergence on register digest.
+	var diverged = IcountLedger.New()
+	MustOk(diverged.Record(1u64, 1000u64, "aabbccdd11223344"))
+	MustOk(diverged.Record(2u64, 2500u64, "0000000000000000"))
+	MustOk(diverged.Record(3u64, 4096u64, "deadbeefcafebabe"))
+	let out = golden.Compare(diverged)
+	t.Equal(out.IsMatched(), false)
+	t.Equal(out, IcountOutcome.Diverged(2u64, 2500u64, "5566778899aabbcc", "0000000000000000"))
+
+	// Divergence on truncated replay ledger.
+	var shorter = IcountLedger.New()
+	MustOk(shorter.Record(1u64, 1000u64, "aabbccdd11223344"))
+	t.Equal(golden.Compare(shorter), IcountOutcome.Diverged(2u64, 2500u64, "5566778899aabbcc", "<missing>"))
+
+	// Deterministic VcpuRegs digest.
+	var regs = backend.VcpuRegs.Zero()
+	regs.pc = 0x1000_0040u64
+	regs.gpr[0] = 0x42u64
+	let d1 = ComputeRegsDigest(regs)
+	let d2 = ComputeRegsDigest(regs)
+	t.Equal(d1.Len(), 16)
+	t.Equal(d1, d2)
+	regs.gpr[0] = 0x43u64
+	t.Equal(ComputeRegsDigest(regs) != d1, true)
+}

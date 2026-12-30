@@ -1,0 +1,395 @@
+//! Pure-Lin QCOW2 header parser, minimal header builder, and fail-closed backing-chain validator.
+
+import vmm.backend
+
+/// QCOW2 magic bytes `QFI\xfb` (`0x514649FB` big-endian).
+pub const QCOW2_MAGIC: U32 = 0x5146_49FBu32
+
+/// Minimum QCOW2 v2 header size in bytes.
+pub const QCOW2_V2_HEADER_SIZE: I64 = 72
+
+/// Minimum QCOW2 v3 header size in bytes.
+pub const QCOW2_V3_MIN_HEADER_SIZE: I64 = 104
+
+/// Minimum supported `cluster_bits` (9 -> 512 B clusters).
+pub const QCOW2_MIN_CLUSTER_BITS: U32 = 9u32
+
+/// Maximum supported `cluster_bits` (21 -> 2 MiB clusters).
+pub const QCOW2_MAX_CLUSTER_BITS: U32 = 21u32
+
+/// Maximum QCOW2 backing file path length per QEMU spec (1023 bytes).
+pub const QCOW2_MAX_BACKING_FILE_SIZE: U32 = 1023u32
+
+/// Unencrypted QCOW2 image (`crypt_method = 0`).
+pub const QCOW2_CRYPT_NONE: U32 = 0u32
+
+/// Legacy AES encryption (`crypt_method = 1`, rejected by fail-closed chain validator).
+pub const QCOW2_CRYPT_AES: U32 = 1u32
+
+/// LUKS encryption (`crypt_method = 2`, rejected by fail-closed chain validator).
+pub const QCOW2_CRYPT_LUKS: U32 = 2u32
+
+/// Parsed QCOW2 v2/v3 image header metadata.
+pub struct Qcow2Header {
+	pub version: U32
+	pub clusterBits: U32
+	pub clusterSize: U64
+	pub virtualSize: U64
+	pub cryptMethod: U32
+	pub backingFileOffset: U64
+	pub backingFileSize: U32
+	pub backingFile: String
+	pub snapshotsOffset: U64
+	pub nbSnapshots: U32
+	pub headerLength: U32
+}
+
+@Inline
+@NoGC
+fun ReadU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+@Inline
+@NoGC
+fun ReadU64Be(buf: Slice[U8], off: I64) -> U64 {
+	let hi = ReadU32Be(buf, off) as U64
+	let lo = ReadU32Be(buf, off + 4) as U64
+	(hi << 32u64) | lo
+}
+
+@Inline
+@NoGC
+fun WriteU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+@Inline
+@NoGC
+fun WriteU64Be(dst: Slice[U8], off: I64, v: U64) {
+	WriteU32Be(dst, off, ((v >> 32u64) & 0xFFFF_FFFFu64) as U32)
+	WriteU32Be(dst, off + 4, (v & 0xFFFF_FFFFu64) as U32)
+}
+
+/// Parses and validates a big-endian QCOW2 v2/v3 header from `data`.
+pub fun ParseQcow2Header(data: Slice[U8]) -> Qcow2Header ! backend.VmmError {
+	let n = data.Len()
+	if n < QCOW2_V2_HEADER_SIZE {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: image shorter than 72-byte QCOW2 header"))
+	}
+	let magic = ReadU32Be(data, 0)
+	if magic != QCOW2_MAGIC {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: invalid QCOW2 magic"))
+	}
+	let version = ReadU32Be(data, 4)
+	if version != 2u32 && version != 3u32 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: unsupported QCOW2 version ${version}"))
+	}
+	let backingFileOffset = ReadU64Be(data, 8)
+	let backingFileSize = ReadU32Be(data, 16)
+	let clusterBits = ReadU32Be(data, 20)
+	if clusterBits < QCOW2_MIN_CLUSTER_BITS || clusterBits > QCOW2_MAX_CLUSTER_BITS {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: cluster_bits ${clusterBits} out of 9..21 range"))
+	}
+	let clusterSize = 1u64 << (clusterBits as U64)
+	let virtualSize = ReadU64Be(data, 24)
+	if virtualSize == 0u64 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: virtual size must be non-zero"))
+	}
+	let cryptMethod = ReadU32Be(data, 32)
+	if cryptMethod > QCOW2_CRYPT_LUKS {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: unknown crypt_method ${cryptMethod}"))
+	}
+	let nbSnapshots = ReadU32Be(data, 60)
+	let snapshotsOffset = ReadU64Be(data, 64)
+
+	var headerLength = QCOW2_V2_HEADER_SIZE as U32
+	if version == 3u32 {
+		if n < QCOW2_V3_MIN_HEADER_SIZE {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: v3 image shorter than 104-byte header"))
+		}
+		headerLength = ReadU32Be(data, 100)
+		if headerLength as I64 < QCOW2_V3_MIN_HEADER_SIZE || headerLength as U64 > clusterSize {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: invalid v3 header_length ${headerLength}"))
+		}
+	}
+
+	if backingFileSize > QCOW2_MAX_BACKING_FILE_SIZE {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: backing_file_size exceeds 1023-byte limit"))
+	}
+	var backingFile = ""
+	if backingFileSize > 0u32 {
+		if backingFileOffset < headerLength as U64 {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: backing file overlaps QCOW2 header"))
+		}
+		if !backend.RangeWithinU64(n as U64, backingFileOffset, backingFileSize as U64) {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.qcow2: backing file path extends beyond header buffer"))
+		}
+		let start = backingFileOffset as I64
+		let end = start + backingFileSize as I64
+		var i = start
+		for i < end {
+			if data[i] == 0u8 {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: backing file path contains NUL byte"))
+			}
+			i += 1
+		}
+		backingFile = String.FromBytes(data[start..end])
+	} else if backingFileOffset != 0u64 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: non-zero backing_file_offset with zero size"))
+	}
+
+	.Ok(Qcow2Header{
+		version: version
+		clusterBits: clusterBits
+		clusterSize: clusterSize
+		virtualSize: virtualSize
+		cryptMethod: cryptMethod
+		backingFileOffset: backingFileOffset
+		backingFileSize: backingFileSize
+		backingFile: backingFile
+		snapshotsOffset: snapshotsOffset
+		nbSnapshots: nbSnapshots
+		headerLength: headerLength
+	})
+}
+
+fun HasWindowsDrivePrefix(p: String) -> Bool {
+	if p.Len() >= 2 {
+		let b0 = p.ByteAt(0)
+		let b1 = p.ByteAt(1)
+		let isAlpha = (b0 >= b'A' && b0 <= b'Z') || (b0 >= b'a' && b0 <= b'z')
+		return isAlpha && b1 == b':'
+	}
+	false
+}
+
+fun IsAbsolutePath(p: String) -> Bool {
+	if p.Len() == 0 {
+		return false
+	}
+	p.ByteAt(0) == b'/' || HasWindowsDrivePrefix(p)
+}
+
+fun ValidatePathCharsAndNoTraversal(p: String) -> Unit ! backend.VmmError {
+	let n = p.Len()
+	if n == 0 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: empty path"))
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		let isSep = if atEnd { true } else { p.ByteAt(i) == b'/' }
+		if !atEnd {
+			let b = p.ByteAt(i)
+			if b == 0u8 || b == b'\\' || b < 0x20u8 {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: path contains forbidden character"))
+			}
+		}
+		if isSep {
+			let seg = p.Slice(segStart, i)
+			if seg == ".." {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: path traversal '..' rejected"))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun NormalizePosixPath(p: String) -> String {
+	let isAbs = p.Len() > 0 && p.ByteAt(0) == b'/'
+	let segs = List[String].New()
+	let n = p.Len()
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let isSep = if i == n { true } else { p.ByteAt(i) == b'/' }
+		if isSep {
+			let seg = p.Slice(segStart, i)
+			if seg.Len() > 0 && seg != "." {
+				segs.Push(seg)
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	let sb = StringBuilder.WithCapacity(p.Len() + 1)
+	if isAbs {
+		sb.AppendByte(b'/')
+	}
+	var k: I64 = 0
+	let m = segs.Len()
+	for k < m {
+		if k > 0 {
+			sb.AppendByte(b'/')
+		}
+		sb.Append(segs[k])
+		k += 1
+	}
+	let out = sb.Build()
+	if out.Len() == 0 {
+		if isAbs { "/" } else { "." }
+	} else {
+		out
+	}
+}
+
+fun ParentDir(normPath: String) -> String {
+	let n = normPath.Len()
+	var i = n - 1
+	for i >= 0 {
+		if normPath.ByteAt(i) == b'/' {
+			if i == 0 {
+				return "/"
+			}
+			return normPath.Slice(0, i)
+		}
+		i -= 1
+	}
+	"."
+}
+
+fun JoinNormalized(dir: String, rel: String) -> String {
+	if dir == "." {
+		return NormalizePosixPath(rel)
+	}
+	if dir == "/" {
+		return NormalizePosixPath("/" + rel)
+	}
+	NormalizePosixPath(dir + "/" + rel)
+}
+
+fun IsWithinBaseDir(baseDir: String, candidate: String) -> Bool {
+	if baseDir == "." {
+		return !IsAbsolutePath(candidate)
+	}
+	if baseDir == "/" {
+		return candidate.StartsWith("/")
+	}
+	if candidate == baseDir {
+		return true
+	}
+	let prefix = baseDir + "/"
+	candidate.StartsWith(prefix)
+}
+
+fun ContainsString(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	let n = list.Len()
+	for i < n {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Fail-closed QCOW2 backing-chain validator.
+/// Rejects path traversal (`..`, backslashes, control bytes), absolute escapes outside the
+/// root image's base directory, cycles, unknown magic/malformed headers, unsupported
+/// `cryptMethod != 0`, and chains deeper than `maxDepth`.
+pub fun ValidateBackingChain(
+	rootPath: String,
+	readHeaderFn: (String) -> List[U8] ! backend.VmmError,
+	maxDepth: I64,
+) -> List[Qcow2Header] ! backend.VmmError {
+	if maxDepth <= 0 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: maxDepth must be positive"))
+	}
+	try ValidatePathCharsAndNoTraversal(rootPath)
+	let normRoot = NormalizePosixPath(rootPath)
+	let baseDir = ParentDir(normRoot)
+
+	let headers = List[Qcow2Header].New()
+	let visited = List[String].New()
+	var currentPath = normRoot
+
+	var depth: I64 = 0
+	for depth < maxDepth {
+		if ContainsString(visited, currentPath) {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qcow2: backing chain cycle detected at '${currentPath}'"))
+		}
+		visited.Push(currentPath)
+
+		let raw = try readHeaderFn(currentPath)
+		let hdr = try ParseQcow2Header(raw.AsSlice())
+		if hdr.cryptMethod != QCOW2_CRYPT_NONE {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: unsupported encrypted image crypt_method=${hdr.cryptMethod}"))
+		}
+		headers.Push(hdr)
+
+		if hdr.backingFile.Len() == 0 {
+			return .Ok(headers)
+		}
+
+		try ValidatePathCharsAndNoTraversal(hdr.backingFile)
+		let nextPath = if IsAbsolutePath(hdr.backingFile) {
+			let normAbs = NormalizePosixPath(hdr.backingFile)
+			if !IsWithinBaseDir(baseDir, normAbs) {
+				return .Err(backend.NewVmmError(
+					.InvalidInput,
+					"vmm.qcow2: absolute backing path '${hdr.backingFile}' escapes base dir",
+				))
+			}
+			normAbs
+		} else {
+			let curDir = ParentDir(currentPath)
+			let joined = JoinNormalized(curDir, hdr.backingFile)
+			if !IsWithinBaseDir(baseDir, joined) {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qcow2: backing path '${hdr.backingFile}' escapes base dir"))
+			}
+			joined
+		}
+		currentPath = nextPath
+		depth += 1
+	}
+
+	if ContainsString(visited, currentPath) {
+		return .Err(backend.NewVmmError(.InvalidState, "vmm.qcow2: backing chain cycle detected at '${currentPath}'"))
+	}
+	.Err(backend.NewVmmError(.OutOfBounds, "vmm.qcow2: backing chain depth exceeds maxDepth=${maxDepth}"))
+}
+
+/// Constructs a deterministic minimal big-endian QCOW2 v2 or v3 header with an optional
+/// backing file path stored immediately after the header.
+pub fun BuildMinimalQcow2Header(version: U32, clusterBits: U32, virtualSize: U64, backingFile: String) -> List[U8] {
+	let hdrLen = if version == 2u32 {
+		QCOW2_V2_HEADER_SIZE
+	} else {
+		QCOW2_V3_MIN_HEADER_SIZE
+	}
+	let bfBytes = backingFile.Bytes()
+	let totalLen = hdrLen + bfBytes.Len()
+	let out = List[U8].WithCapacity(totalLen)
+	var z: I64 = 0
+	for z < hdrLen {
+		out.Push(0u8)
+		z += 1
+	}
+	let hdr = out.AsSlice()
+	WriteU32Be(hdr, 0, QCOW2_MAGIC)
+	WriteU32Be(hdr, 4, version)
+	if bfBytes.Len() > 0 {
+		WriteU64Be(hdr, 8, hdrLen as U64)
+		WriteU32Be(hdr, 16, bfBytes.Len() as U32)
+	}
+	WriteU32Be(hdr, 20, clusterBits)
+	WriteU64Be(hdr, 24, virtualSize)
+	WriteU32Be(hdr, 32, QCOW2_CRYPT_NONE)
+	if version != 2u32 {
+		WriteU32Be(hdr, 96, 4u32) // refcount_order = 4 (16-bit refcounts)
+		WriteU32Be(hdr, 100, hdrLen as U32)
+	}
+	if bfBytes.Len() > 0 {
+		out.AppendSlice(bfBytes)
+	}
+	out
+}

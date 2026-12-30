@@ -1,0 +1,257 @@
+//! Built-in VM machine profiles, JSON catalog renderer, and host compatibility validator.
+
+import std.json
+import vmm.backend
+
+/// Hypervisor / CPU emulation acceleration mode for a `VmProfile`.
+pub enum VmAccelMode {
+	Kvm
+	Hvf
+	Tcg
+	TcgIcount
+}
+
+def VmAccelMode: Eq, ToString {
+	pub fun Eq(self, other: VmAccelMode) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Kvm => 0u8
+			.Hvf => 1u8
+			.Tcg => 2u8
+			.TcgIcount => 3u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Kvm => "kvm"
+			.Hvf => "hvf"
+			.Tcg => "tcg"
+			.TcgIcount => "tcg-icount"
+		}
+	}
+}
+
+/// Declarative VM machine sizing and acceleration profile.
+pub struct VmProfile {
+	pub name: String
+	pub osFamily: String
+	pub arch: String
+	pub accel: VmAccelMode
+	pub cpus: U32
+	pub memoryMiB: U64
+	pub diskGiB: U64
+	pub minDiskFreeGiB: U64
+	pub display: String
+	pub description: String
+	pub requiresAppleHardwareNote: Bool
+}
+
+/// Returns the built-in catalog of VM profiles (`macos26-x64`, `macos27-arm64`,
+/// `linux-kvm-x64`, `linux-tcg-rr`).
+pub fun BuiltinVmProfiles() -> List[VmProfile] {
+	let out = List[VmProfile].WithCapacity(4)
+	out.Push(VmProfile{
+		name: "macos26-x64"
+		osFamily: "macos"
+		arch: "x86_64"
+		accel: .Hvf
+		cpus: 4u32
+		memoryMiB: 8192u64
+		diskGiB: 64u64
+		minDiskFreeGiB: 80u64
+		display: "cocoa"
+		description: "macOS 26 (x86_64) desktop VM profile using Hypervisor.framework"
+		requiresAppleHardwareNote: true
+	})
+	out.Push(VmProfile{
+		name: "macos27-arm64"
+		osFamily: "macos"
+		arch: "arm64"
+		accel: .Hvf
+		cpus: 4u32
+		memoryMiB: 8192u64
+		diskGiB: 64u64
+		minDiskFreeGiB: 80u64
+		display: "cocoa"
+		description: "macOS 27 (Apple Silicon arm64) VM profile using Hypervisor.framework"
+		requiresAppleHardwareNote: true
+	})
+	out.Push(VmProfile{
+		name: "linux-kvm-x64"
+		osFamily: "linux"
+		arch: "x86_64"
+		accel: .Kvm
+		cpus: 4u32
+		memoryMiB: 4096u64
+		diskGiB: 32u64
+		minDiskFreeGiB: 40u64
+		display: "none"
+		description: "Linux x86_64 hardware-accelerated KVM microVM profile"
+		requiresAppleHardwareNote: false
+	})
+	out.Push(VmProfile{
+		name: "linux-tcg-rr"
+		osFamily: "linux"
+		arch: "x86_64"
+		accel: .TcgIcount
+		cpus: 1u32
+		memoryMiB: 2048u64
+		diskGiB: 16u64
+		minDiskFreeGiB: 20u64
+		display: "none"
+		description: "Linux x86_64 deterministic TCG icount record/replay VM profile"
+		requiresAppleHardwareNote: false
+	})
+	out
+}
+
+/// Looks up a built-in VM profile by exact `name`.
+pub fun FindVmProfile(name: String) -> ?VmProfile {
+	let profiles = BuiltinVmProfiles()
+	var i: I64 = 0
+	let n = profiles.Len()
+	for i < n {
+		if profiles[i].name == name {
+			return .Some(profiles[i])
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Renders the built-in VM profile catalog as a compact RFC 8259 JSON array.
+pub fun RenderProfilesJson() -> String {
+	let profiles = BuiltinVmProfiles()
+	let sb = StringBuilder.WithCapacity(768)
+	sb.AppendByte(b'[')
+	var i: I64 = 0
+	let n = profiles.Len()
+	for i < n {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		let p = profiles[i]
+		let nameEsc = json.EscapeString(p.name)
+		let osEsc = json.EscapeString(p.osFamily)
+		let archEsc = json.EscapeString(p.arch)
+		let accelEsc = json.EscapeString(p.accel.ToString())
+		let dispEsc = json.EscapeString(p.display)
+		let descEsc = json.EscapeString(p.description)
+		let appleFlag = if p.requiresAppleHardwareNote {
+			"true"
+		} else {
+			"false"
+		}
+		sb.Append(#"{"name":"$#{nameEsc}","os_family":"$#{osEsc}","arch":"$#{archEsc}","accel":"$#{accelEsc}","#)
+		sb.Append(#""cpus":$#{p.cpus},"memory_mib":$#{p.memoryMiB},"disk_gib":$#{p.diskGiB},"#)
+		sb.Append(#""min_disk_free_gib":$#{p.minDiskFreeGiB},"display":"$#{dispEsc}","#)
+		sb.Append(#""description":"$#{descEsc}","requires_apple_hardware_note":$#{appleFlag}}"#)
+		i += 1
+	}
+	sb.AppendByte(b']')
+	sb.Build()
+}
+
+fun NormalizeOs(os: String) -> String {
+	if os == "darwin" || os == "macOS" || os == "Darwin" {
+		"macos"
+	} else if os == "Linux" {
+		"linux"
+	} else if os == "Windows" {
+		"windows"
+	} else {
+		os
+	}
+}
+
+fun NormalizeArch(arch: String) -> String {
+	if arch == "aarch64" || arch == "ARM64" {
+		"arm64"
+	} else if arch == "amd64" || arch == "X86_64" {
+		"x86_64"
+	} else {
+		arch
+	}
+}
+
+/// Validates whether a host (`hostOs`, `hostArch`, `kvmReady`, `freeDiskGiB`) satisfies
+/// `profile`'s hard acceleration and storage prerequisites.
+/// Returns advisory notes on success (such as Apple hardware licensing notice or cross-arch
+/// TCG software emulation notice) or `VmmError` on unmet hard requirements.
+pub fun ValidateProfileHost(
+	profile: VmProfile,
+	hostOs: String,
+	hostArch: String,
+	kvmReady: Bool,
+	freeDiskGiB: U64,
+) -> List[String] ! backend.VmmError {
+	if profile.cpus == 0u32 || profile.memoryMiB == 0u64 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.machine: profile '${profile.name}' has zero cpus or memory"))
+	}
+	if freeDiskGiB < profile.minDiskFreeGiB {
+		return .Err(backend.NewVmmError(
+			.CapacityFull,
+			"vmm.machine: profile '${profile.name}' requires >=${profile.minDiskFreeGiB} GiB free disk (host has ${freeDiskGiB} GiB)",
+		))
+	}
+
+	let normOs = NormalizeOs(hostOs)
+	let normHostArch = NormalizeArch(hostArch)
+	let normProfArch = NormalizeArch(profile.arch)
+
+	match profile.accel {
+		.Kvm => {
+			if normOs != "linux" {
+				return .Err(backend.NewVmmError(
+					.HypervisorError,
+					"vmm.machine: KVM profile '${profile.name}' requires a Linux host",
+				))
+			}
+			if !kvmReady {
+				return .Err(backend.NewVmmError(
+					.HypervisorError,
+					"vmm.machine: KVM profile '${profile.name}' requires /dev/kvm access",
+				))
+			}
+			if normHostArch != normProfArch {
+				return .Err(backend.NewVmmError(
+					.HypervisorError,
+					"vmm.machine: KVM profile '${profile.name}' (${normProfArch}) mismatches host arch '${normHostArch}'",
+				))
+			}
+		}
+		.Hvf => {
+			if normOs != "macos" {
+				return .Err(backend.NewVmmError(
+					.HypervisorError,
+					"vmm.machine: HVF profile '${profile.name}' requires a macOS host",
+				))
+			}
+			if normHostArch != normProfArch {
+				return .Err(backend.NewVmmError(
+					.HypervisorError,
+					"vmm.machine: HVF profile '${profile.name}' (${normProfArch}) mismatches host arch '${normHostArch}'",
+				))
+			}
+		}
+		.Tcg => {}
+		.TcgIcount => {
+			if profile.cpus > 1u32 {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.machine: deterministic tcg-icount profile requires single vCPU"))
+			}
+		}
+	}
+
+	let notes = List[String].New()
+	if profile.requiresAppleHardwareNote {
+		notes.Push("macOS guest virtualization requires genuine Apple-branded hardware per Apple SLA")
+	}
+	if (profile.accel == .Tcg || profile.accel == .TcgIcount) && normHostArch != normProfArch {
+		notes.Push("running ${normProfArch} guest on ${normHostArch} host via software TCG emulation")
+	}
+	.Ok(notes)
+}

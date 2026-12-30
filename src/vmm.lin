@@ -4,10 +4,12 @@
 //! - Layer 0 `vmm.backend`: Frozen `HypervisorBackend` DIP trait (consumed by `hvf`, `kvm`, `oci-runtime`),
 //!   `VcpuExit`, `VcpuRegs`, `VmConfig`, `GuestMemMapping`, `MockHypervisorBackend`.
 //! - Layer 1 `vmm.mem`: `GuestMemory`, `MemRegion` (contiguous/sparse GPA regions, dirty-page tracking).
-//! - Layer 2 `vmm.boot`: ELF64 & raw-kernel loader (`LoadElf64`, `LoadRawKernel`, `BuildMinimalElf64`).
+//! - Layer 1 `vmm.qmp`: Pure-Lin QEMU Machine Protocol JSON codec, `QmpSession`, and deterministic `icount` RR `IcountLedger`.
+//! - Layer 1 `vmm.qcow2`: Pure-Lin QCOW2 v2/v3 header parser, minimal header builder, and fail-closed backing-chain validator.
+//! - Layer 2 `vmm.boot`: ELF64, Mach-O 32/64/Fat, and raw-kernel loader/inspector (`LoadElf64`, `LoadRawKernel`, `ParseMachoHeader`).
 //! - Layer 2 `vmm.virtio`: VirtIO MMIO v2 transport + `VirtioConsole`, `VirtioBlk[D]` (reuses `fs-bare.BlockDevice`),
 //!   `VirtioNet[N]` (reuses `net-bare.NetDevice`), `VirtioRng`, and `MmioBus[D, N]`.
-//! - Layer 3 `vmm.machine`: `MicroVm[B, D, N]`, `VmRunReport`, `RunStopReason`.
+//! - Layer 3 `vmm.machine`: `MicroVm[B, D, N]`, `VmRunReport`, `RunStopReason`, `VmProfile`, `ValidateProfileHost`.
 //!
 //! Note: Implementors of the frozen `HypervisorBackend` DIP trait import `vmm.backend` directly.
 
@@ -15,6 +17,8 @@ import vmm.backend as vmm_backend
 import vmm.boot as vmm_boot
 import vmm.machine as vmm_machine
 import vmm.mem as vmm_mem
+import vmm.qcow2 as vmm_qcow2
+import vmm.qmp as vmm_qmp
 import vmm.virtio as vmm_virtio
 
 // --- Layer 0: backend ---
@@ -58,8 +62,70 @@ pub const GUEST_PAGE_SIZE: U64 = vmm_mem.GUEST_PAGE_SIZE
 pub alias MemRegion = vmm_mem.MemRegion
 pub alias GuestMemory = vmm_mem.GuestMemory
 
+// --- Layer 1: qmp ---
+pub alias QmpGreeting = vmm_qmp.QmpGreeting
+pub alias QmpCommand = vmm_qmp.QmpCommand
+pub alias QmpVmStatus = vmm_qmp.QmpVmStatus
+pub alias QmpResponse = vmm_qmp.QmpResponse
+pub alias QmpSessionState = vmm_qmp.QmpSessionState
+pub alias QmpSession = vmm_qmp.QmpSession
+pub alias IcountCheckpoint = vmm_qmp.IcountCheckpoint
+pub alias IcountOutcome = vmm_qmp.IcountOutcome
+pub alias IcountLedger = vmm_qmp.IcountLedger
+
+pub fun ParseQmpGreeting(line: String) -> QmpGreeting ! VmmError {
+	vmm_qmp.ParseQmpGreeting(line)
+}
+
+pub fun EncodeQmpCommand(cmd: QmpCommand) -> String ! VmmError {
+	vmm_qmp.EncodeQmpCommand(cmd)
+}
+
+pub fun ParseQmpResponse(line: String) -> QmpResponse ! VmmError {
+	vmm_qmp.ParseQmpResponse(line)
+}
+
+pub fun ComputeRegsDigest(regs: VcpuRegs) -> String {
+	vmm_qmp.ComputeRegsDigest(regs)
+}
+
+// --- Layer 1: qcow2 ---
+pub const QCOW2_MAGIC: U32 = vmm_qcow2.QCOW2_MAGIC
+pub const QCOW2_CRYPT_NONE: U32 = vmm_qcow2.QCOW2_CRYPT_NONE
+pub const QCOW2_CRYPT_AES: U32 = vmm_qcow2.QCOW2_CRYPT_AES
+pub const QCOW2_CRYPT_LUKS: U32 = vmm_qcow2.QCOW2_CRYPT_LUKS
+pub alias Qcow2Header = vmm_qcow2.Qcow2Header
+
+pub fun ParseQcow2Header(data: Slice[U8]) -> Qcow2Header ! VmmError {
+	vmm_qcow2.ParseQcow2Header(data)
+}
+
+pub fun ValidateBackingChain(
+	rootPath: String,
+	readHeaderFn: (String) -> List[U8] ! VmmError,
+	maxDepth: I64,
+) -> List[Qcow2Header] ! VmmError {
+	vmm_qcow2.ValidateBackingChain(rootPath, readHeaderFn, maxDepth)
+}
+
+pub fun BuildMinimalQcow2Header(version: U32, clusterBits: U32, virtualSize: U64, backingFile: String) -> List[U8] {
+	vmm_qcow2.BuildMinimalQcow2Header(version, clusterBits, virtualSize, backingFile)
+}
+
 // --- Layer 2: boot ---
 pub alias LoadedKernel = vmm_boot.LoadedKernel
+pub const MH_MAGIC: U32 = vmm_boot.MH_MAGIC
+pub const MH_CIGAM: U32 = vmm_boot.MH_CIGAM
+pub const MH_MAGIC_64: U32 = vmm_boot.MH_MAGIC_64
+pub const MH_CIGAM_64: U32 = vmm_boot.MH_CIGAM_64
+pub const FAT_MAGIC: U32 = vmm_boot.FAT_MAGIC
+pub const FAT_CIGAM: U32 = vmm_boot.FAT_CIGAM
+pub const LC_CODE_SIGNATURE: U32 = vmm_boot.LC_CODE_SIGNATURE
+pub const MH_EXECUTE: U32 = vmm_boot.MH_EXECUTE
+pub const MH_DYLIB: U32 = vmm_boot.MH_DYLIB
+pub alias MachoCpuArch = vmm_boot.MachoCpuArch
+pub alias MachoSliceInfo = vmm_boot.MachoSliceInfo
+pub alias MachoInfo = vmm_boot.MachoInfo
 
 pub fun LoadElf64(image: Slice[U8], var guestMem: GuestMemory) -> LoadedKernel ! VmmError {
 	vmm_boot.LoadElf64(image, var guestMem)
@@ -76,6 +142,26 @@ pub fun LoadRawKernel(
 
 pub fun BuildMinimalElf64(arch: Arch, entryPoint: U64, loadGpa: U64, code: Slice[U8], loadMemSize: U64) -> List[U8] {
 	vmm_boot.BuildMinimalElf64(arch, entryPoint, loadGpa, code, loadMemSize)
+}
+
+pub fun IsMachoMagic(bytes: Slice[U8]) -> Bool {
+	vmm_boot.IsMachoMagic(bytes)
+}
+
+pub fun ParseMachoHeader(bytes: Slice[U8]) -> MachoInfo ! VmmError {
+	vmm_boot.ParseMachoHeader(bytes)
+}
+
+pub fun BuildMinimalMacho64(arch: MachoCpuArch, fileType: U32, bigEndian: Bool, withCodeSig: Bool) -> List[U8] {
+	vmm_boot.BuildMinimalMacho64(arch, fileType, bigEndian, withCodeSig)
+}
+
+pub fun BuildMinimalMacho32(arch: MachoCpuArch, fileType: U32, withCodeSig: Bool) -> List[U8] {
+	vmm_boot.BuildMinimalMacho32(arch, fileType, withCodeSig)
+}
+
+pub fun BuildMinimalFatMacho(slices: List[List[U8]]) -> List[U8] {
+	vmm_boot.BuildMinimalFatMacho(slices)
 }
 
 // --- Layer 2: virtio ---
@@ -100,3 +186,27 @@ pub alias VirtioRng = vmm_virtio.VirtioRng
 pub const DEFAULT_RAM_BASE: U64 = vmm_machine.DEFAULT_RAM_BASE
 pub alias RunStopReason = vmm_machine.RunStopReason
 pub alias VmRunReport = vmm_machine.VmRunReport
+pub alias VmAccelMode = vmm_machine.VmAccelMode
+pub alias VmProfile = vmm_machine.VmProfile
+
+pub fun BuiltinVmProfiles() -> List[VmProfile] {
+	vmm_machine.BuiltinVmProfiles()
+}
+
+pub fun FindVmProfile(name: String) -> ?VmProfile {
+	vmm_machine.FindVmProfile(name)
+}
+
+pub fun RenderProfilesJson() -> String {
+	vmm_machine.RenderProfilesJson()
+}
+
+pub fun ValidateProfileHost(
+	profile: VmProfile,
+	hostOs: String,
+	hostArch: String,
+	kvmReady: Bool,
+	freeDiskGiB: U64,
+) -> List[String] ! VmmError {
+	vmm_machine.ValidateProfileHost(profile, hostOs, hostArch, kvmReady, freeDiskGiB)
+}

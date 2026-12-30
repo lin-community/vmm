@@ -1,0 +1,185 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+fun MustOkV02[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestMachoThin3264BeAndFatUniversalParsing(t: ^testing.Test) {
+	// 64-bit LE arm64 with LC_CODE_SIGNATURE.
+	let arm64Bin = BuildMinimalMacho64(.Arm64, MH_EXECUTE, false, true)
+	t.Equal(IsMachoMagic(arm64Bin.AsSlice()), true)
+	let armInfo = MustOkV02(ParseMachoHeader(arm64Bin.AsSlice()))
+	t.Equal(armInfo.isFat, false)
+	t.Equal(armInfo.magic, MH_MAGIC_64)
+	t.Equal(armInfo.arch, MachoCpuArch.Arm64)
+	t.Equal(armInfo.is64Bit, true)
+	t.Equal(armInfo.fileType, MH_EXECUTE)
+	t.Equal(armInfo.ncmds, 1u32)
+	t.Equal(armInfo.hasCodeSignature, true)
+	t.Equal(armInfo.slices.Len(), 1)
+
+	// 64-bit BE (MH_CIGAM_64) x86_64 without code signature.
+	let x64BeBin = BuildMinimalMacho64(.X86_64, MH_DYLIB, true, false)
+	t.Equal(IsMachoMagic(x64BeBin.AsSlice()), true)
+	let beInfo = MustOkV02(ParseMachoHeader(x64BeBin.AsSlice()))
+	t.Equal(beInfo.magic, MH_CIGAM_64)
+	t.Equal(beInfo.arch, MachoCpuArch.X86_64)
+	t.Equal(beInfo.slices[0].isBigEndian, true)
+	t.Equal(beInfo.fileType, MH_DYLIB)
+	t.Equal(beInfo.hasCodeSignature, false)
+
+	// 32-bit LE i386 & arm.
+	let i386Bin = BuildMinimalMacho32(.I386, MH_EXECUTE, false)
+	let i386Info = MustOkV02(ParseMachoHeader(i386Bin.AsSlice()))
+	t.Equal(i386Info.is64Bit, false)
+	t.Equal(i386Info.arch, MachoCpuArch.I386)
+
+	let arm32Bin = BuildMinimalMacho32(.Arm, MH_EXECUTE, true)
+	let arm32Info = MustOkV02(ParseMachoHeader(arm32Bin.AsSlice()))
+	t.Equal(arm32Info.arch, MachoCpuArch.Arm)
+	t.Equal(arm32Info.hasCodeSignature, true)
+
+	// Fat Universal Binary combining x86_64 (unsigned) + arm64 (signed).
+	let x64Bin = BuildMinimalMacho64(.X86_64, MH_EXECUTE, false, false)
+	let slices = List[List[U8]].New()
+	slices.Push(x64Bin)
+	slices.Push(arm64Bin)
+	let fatBin = BuildMinimalFatMacho(slices)
+	t.Equal(IsMachoMagic(fatBin.AsSlice()), true)
+	let fatInfo = MustOkV02(ParseMachoHeader(fatBin.AsSlice()))
+	t.Equal(fatInfo.isFat, true)
+	t.Equal(fatInfo.magic, FAT_MAGIC)
+	t.Equal(fatInfo.slices.Len(), 2)
+	t.Equal(fatInfo.slices[0].arch, MachoCpuArch.X86_64)
+	t.Equal(fatInfo.slices[0].hasCodeSignature, false)
+	t.Equal(fatInfo.slices[1].arch, MachoCpuArch.Arm64)
+	t.Equal(fatInfo.slices[1].hasCodeSignature, true)
+	t.Equal(fatInfo.hasCodeSignature, true)
+
+	// Non-Mach-O ELF bytes rejected.
+	let elfBytes = BuildMinimalElf64(.X86_64, 0x1000u64, 0x1000u64, arm64Bin.AsSlice(), 64u64)
+	t.Equal(IsMachoMagic(elfBytes.AsSlice()), false)
+	match ParseMachoHeader(elfBytes.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected non-Mach-O rejection"
+	}
+}
+
+@Test
+fun TestBuiltinVmProfilesJsonAndHostValidation(t: ^testing.Test) {
+	let profiles = BuiltinVmProfiles()
+	t.Equal(profiles.Len(), 4)
+
+	// Verify RenderProfilesJson produces valid JSON with all 4 profiles.
+	let rendered = RenderProfilesJson()
+	let parsed = MustOkV02(json.Parse(rendered))
+	match parsed.AsArr() {
+		.Some(arr) => t.Equal(arr.Len(), 4)
+		.None => panic "expected JSON array of profiles"
+	}
+
+	// Lookup built-in profiles and validate against host configurations.
+	let macArm = match FindVmProfile("macos27-arm64") {
+		.Some(p) => p
+		.None => panic "missing macos27-arm64"
+	}
+	t.Equal(macArm.accel, VmAccelMode.Hvf)
+	t.Equal(macArm.requiresAppleHardwareNote, true)
+	let macNotes = MustOkV02(ValidateProfileHost(macArm, "macos", "aarch64", false, 120u64))
+	t.Equal(macNotes.Len(), 1)
+	// Reject macos27-arm64 on Linux host and on low disk.
+	match ValidateProfileHost(macArm, "linux", "arm64", true, 120u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.HypervisorError)
+		.Ok(_) => panic "expected HVF on Linux rejection"
+	}
+	match ValidateProfileHost(macArm, "macos", "arm64", false, 32u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.CapacityFull)
+		.Ok(_) => panic "expected low disk rejection"
+	}
+
+	let macX64 = match FindVmProfile("macos26-x64") {
+		.Some(p) => p
+		.None => panic "missing macos26-x64"
+	}
+	t.Equal(macX64.arch, "x86_64")
+	_ = MustOkV02(ValidateProfileHost(macX64, "darwin", "amd64", false, 100u64))
+
+	let linKvm = match FindVmProfile("linux-kvm-x64") {
+		.Some(p) => p
+		.None => panic "missing linux-kvm-x64"
+	}
+	t.Equal(linKvm.accel, VmAccelMode.Kvm)
+	let kvmNotes = MustOkV02(ValidateProfileHost(linKvm, "linux", "x86_64", true, 64u64))
+	t.Equal(kvmNotes.Len(), 0)
+	match ValidateProfileHost(linKvm, "linux", "x86_64", false, 64u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.HypervisorError)
+		.Ok(_) => panic "expected kvmReady=false rejection"
+	}
+
+	let linRr = match FindVmProfile("linux-tcg-rr") {
+		.Some(p) => p
+		.None => panic "missing linux-tcg-rr"
+	}
+	t.Equal(linRr.accel, VmAccelMode.TcgIcount)
+	let crossNotes = MustOkV02(ValidateProfileHost(linRr, "macos", "arm64", false, 40u64))
+	t.Equal(crossNotes.Len(), 1)
+
+	match FindVmProfile("nonexistent-profile") {
+		.None => {}
+		.Some(_) => panic "expected None for unknown profile"
+	}
+}
+
+@Test
+fun TestVmmV02FacadeEndToEndIntegration(t: ^testing.Test) {
+	// 1. Select deterministic RR profile and validate on host.
+	let prof = match FindVmProfile("linux-tcg-rr") {
+		.Some(p) => p
+		.None => panic "missing linux-tcg-rr"
+	}
+	_ = MustOkV02(ValidateProfileHost(prof, "linux", "x86_64", false, 50u64))
+
+	// 2. Validate QCOW2 overlay -> base chain via root facade.
+	let readHdr: (String) -> List[U8] ! VmmError = (p: String) => {
+		if p == "disks/rr-run.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, prof.diskGiB * 1024u64 * 1024u64 * 1024u64, "golden.qcow2"))
+		}
+		if p == "disks/golden.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, prof.diskGiB * 1024u64 * 1024u64 * 1024u64, ""))
+		}
+		.Err(NewVmmError(.NotFound, p))
+	}
+	let chain = MustOkV02(ValidateBackingChain("disks/rr-run.qcow2", readHdr, 4))
+	t.Equal(chain.Len(), 2)
+
+	// 3. Run QMP session handshake -> standby -> wake and record icount ledger from VcpuRegs.
+	var sess = QmpSession.New()
+	_ = MustOkV02(sess.OnGreeting(#"{"QMP":{"version":{"qemu":{"major":9,"minor":2,"micro":0},"package":""},"capabilities":[]}}"#))
+	_ = MustOkV02(sess.BeginCommand(.QmpCapabilities))
+	_ = MustOkV02(sess.OnResponse(#"{"return":{}}"#))
+	_ = MustOkV02(sess.BeginCommand(.Stop))
+	_ = MustOkV02(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(sess.running, false)
+
+	var regs = VcpuRegs.Zero()
+	regs.pc = DEFAULT_RAM_BASE
+	var rec = IcountLedger.New()
+	MustOkV02(rec.Record(1u64, 512u64, ComputeRegsDigest(regs)))
+	regs.pc += 16u64
+	MustOkV02(rec.Record(2u64, 1024u64, ComputeRegsDigest(regs)))
+
+	let jsonLedger = rec.EncodeJson()
+	let replayed = MustOkV02(IcountLedger.DecodeJson(jsonLedger))
+	t.Equal(rec.Compare(replayed), IcountOutcome.Matched)
+
+	_ = MustOkV02(sess.BeginCommand(.Cont))
+	_ = MustOkV02(sess.OnResponse(#"{"return":{}}"#))
+	t.Equal(sess.running, true)
+}

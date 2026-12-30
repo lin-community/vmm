@@ -2,19 +2,21 @@
 
 [English](README.md) | 简体中文
 
-平台无关的纯 Lin 微型虚拟机（microVM）编排器，正式冻结 `HypervisorBackend` DIP 契约（供 `hvf`、`kvm` 与 `oci-runtime` 消费）。采用严格无环分层 DAG 源码布局，提供带脏页追踪的 `GuestMemory`、ELF64/裸内核引导加载器、VirtIO MMIO v2 设备族（`VirtioConsole`、`VirtioBlk`、`VirtioNet`、`VirtioRng`）以及完整离线 `MockHypervisorBackend`。要求 Lin `>=0.22.0-rc.1`。
+平台无关的纯 Lin 微型虚拟机（microVM）编排器，正式冻结 `HypervisorBackend` DIP 契约（供 `hvf`、`kvm` 与 `oci-runtime` 消费）。采用严格无环分层 DAG 源码布局，提供带脏页追踪的 `GuestMemory`、ELF64/Mach-O/裸内核加载与解析器、VirtIO MMIO v2 设备族（`VirtioConsole`、`VirtioBlk`、`VirtioNet`、`VirtioRng`）、纯 Lin QMP 与 `icount` RR 账本、QCOW2 头解析与 fail-closed 依赖链校验器、声明式 VM 主机画像以及完整离线 `MockHypervisorBackend`。要求 Lin `>=0.22.0-rc.2`。
 
 ## 分层无环 DAG 架构（零循环导入）
 
 ```text
 Layer 4 (门面层):   vmm               (src/vmm.lin)
                       │
-Layer 3 (整机编排): vmm.machine       (src/machine/microvm.lin)
+Layer 3 (整机编排): vmm.machine       (src/machine/{microvm,profile}.lin)
                       │
 Layer 2 (设备层):   vmm.virtio ───────┐  (src/virtio/{mmio,console,blk,net,rng,bus}.lin)
-        (引导层):   vmm.boot ─────────┤  (src/boot/elf.lin)
+        (引导层):   vmm.boot ─────────┤  (src/boot/{elf,macho}.lin)
                       │               │
-Layer 1 (内存层):   vmm.mem ──────────┘  (src/mem/guest_mem.lin)
+Layer 1 (内存层):   vmm.mem ──────────┤  (src/mem/guest_mem.lin)
+        (控制层):   vmm.qmp ──────────┤  (src/qmp/{qmp,qmp_rr}.lin)
+        (镜像层):   vmm.qcow2 ────────┘  (src/qcow2/qcow2.lin)
                       │
 Layer 0 (叶子层):   vmm.backend          (src/backend/{error,hypervisor,mock}.lin)
 ```
@@ -46,14 +48,17 @@ pub trait HypervisorBackend {
 
 - **`GuestMemory`（`vmm.mem`）**：支持连续与稀疏无重叠 GPA 内存区域、防溢出越界检查读写、只读保护以及 4 KiB 页粒度脏页追踪（`TotalDirtyPages`、`ClearDirtyPages`），杜绝越界 panic。
 - **VirtIO MMIO v2 与 Split Virtqueue（`vmm.virtio`）**：遵循 OASIS VirtIO 1.2 规范的 MMIO v2 寄存器与 Split Virtqueue 描述符/Avail/Used 环遍历，内置最大链长防死循环保护（`MAX_DESC_CHAIN_LEN = 32`），实现 `VirtioConsole`、`VirtioBlk[D]`（`IN`/`OUT`/`FLUSH`/`GET_ID` 直连 `fs_bare.BlockDevice`）、`VirtioNet[N]`（`virtio_net_hdr_v1` 收发直连 `net_bare.NetDevice`）及 `VirtioRng`。
-- **ELF64 与裸内核加载器（`vmm.boot`）**：严格校验 ELF64 魔数、位宽、端序、`e_machine`（`x86_64`/`aarch64`/`riscv64`）、Program Header 边界、`p_filesz <= p_memsz`、整数溢出防护与自动 BSS 清零。
+- **ELF64、Mach-O 32/64/Fat 与裸内核加载器（`vmm.boot`）**：严格校验 ELF64 魔数、位宽、端序、`e_machine`（`x86_64`/`aarch64`/`riscv64`）、Program Header 边界、`p_filesz <= p_memsz`、整数溢出防护与自动 BSS 清零；`0.2.0` 新增纯 Lin Mach-O 32/64 与 Fat Universal 镜像头读取及 `LC_CODE_SIGNATURE`（`0x1d`）检测（`IsMachoMagic`、`ParseMachoHeader`）。
+- **QMP JSON 编解码与确定性 `icount` RR 账本（`vmm.qmp`，`0.2.0` 新增）**：纯 Lin QEMU Machine Protocol 编解码器（`ParseQmpGreeting`、`EncodeQmpCommand`、`ParseQmpResponse`）与 `QmpSession` 状态机（覆盖 `qmp_capabilities`、`stop`/`cont`、`query-status`、`query-cpus-fast`、`savevm`/`loadvm`/`delvm`、`screendump`、`quit`），以及用于录制/回放分叉检测的 `IcountLedger`（`Record`、`Compare`、`EncodeJson`、`DecodeJson`）。
+- **QCOW2 镜像头与 fail-closed 依赖链校验器（`vmm.qcow2`，`0.2.0` 新增）**：解析大端 QCOW2 v2/v3 头部（`ParseQcow2Header`、`BuildMinimalQcow2Header`），并提供 fail-closed `ValidateBackingChain` 拒绝路径穿越（`..`）、越界绝对路径、循环引用、未知魔数、加密镜像（`cryptMethod != 0`）与超深链条。
+- **声明式 VM 主机配置画像（`vmm.machine`，`0.2.0` 新增）**：内置 `macos26-x64`、`macos27-arm64`、`linux-kvm-x64`、`linux-tcg-rr` 画像（`BuiltinVmProfiles`、`FindVmProfile`、`RenderProfilesJson`、`ValidateProfileHost`），支持 `Kvm`/`Hvf`/`Tcg`/`TcgIcount` 与磁盘余量校验。
 - **端到端离线 `MockHypervisorBackend`**：直接从已映射的客户机 RAM 中执行合成 ELF64 客户机指令流，无需宿主机虚拟化权限即可完整验证 VirtIO MMIO 探测、基于 `fs-bare` 的块读写刷盘、基于 `net-bare` 的以太网帧双向收发、串口输出、随机数生成及 `Hlt`/`Shutdown` 优雅退出。
 
 ## 使用示例
 
 ```toml
 [dependencies]
-vmm = { pkg = "lin-community/vmm", version = "^0.1.1" }
+vmm = { pkg = "lin-community/vmm", version = "^0.2.0" }
 fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
 net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
 ```

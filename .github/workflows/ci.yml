@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -59,11 +59,11 @@ jobs:
         run: lin check --deny-warnings .
 
       - name: Run tests
-        run: lin test --no-cache -v .
+        run: lin test --no-cache -v ./src/...
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
-        run: lin test --no-cache --race -v .
+        run: lin test --no-cache --race -v ./src/...
 
       - name: Pure-Lin boundary & SAFETY scan
         if: runner.os == 'Linux'

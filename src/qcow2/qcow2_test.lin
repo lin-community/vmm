@@ -1,0 +1,144 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import vmm.backend
+
+fun MustOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestParseQcow2V2AndV3Headers(t: ^testing.Test) {
+	let rawV2 = BuildMinimalQcow2Header(2u32, 16u32, 1024u64 * 1024u64 * 1024u64, "base.qcow2")
+	let hdrV2 = MustOk(ParseQcow2Header(rawV2.AsSlice()))
+	t.Equal(hdrV2.version, 2u32)
+	t.Equal(hdrV2.clusterBits, 16u32)
+	t.Equal(hdrV2.clusterSize, 65536u64)
+	t.Equal(hdrV2.virtualSize, 1024u64 * 1024u64 * 1024u64)
+	t.Equal(hdrV2.cryptMethod, QCOW2_CRYPT_NONE)
+	t.Equal(hdrV2.backingFileOffset, 72u64)
+	t.Equal(hdrV2.backingFileSize, 10u32)
+	t.Equal(hdrV2.backingFile, "base.qcow2")
+	t.Equal(hdrV2.nbSnapshots, 0u32)
+	t.Equal(hdrV2.snapshotsOffset, 0u64)
+
+	let rawV3 = BuildMinimalQcow2Header(3u32, 12u32, 64u64 * 1024u64 * 1024u64, "")
+	let hdrV3 = MustOk(ParseQcow2Header(rawV3.AsSlice()))
+	t.Equal(hdrV3.version, 3u32)
+	t.Equal(hdrV3.clusterBits, 12u32)
+	t.Equal(hdrV3.clusterSize, 4096u64)
+	t.Equal(hdrV3.backingFile, "")
+	t.Equal(hdrV3.headerLength, 104u32)
+}
+
+@Test
+fun TestParseQcow2RejectsMalformedHeaders(t: ^testing.Test) {
+	// Bad magic.
+	let badMagic = BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "")
+	badMagic.AsSlice()[0] = 0x00u8
+	match ParseQcow2Header(badMagic.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected bad magic rejection"
+	}
+
+	// Unsupported version 1.
+	let badVer = BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "")
+	badVer.AsSlice()[7] = 1u8
+	match ParseQcow2Header(badVer.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected version rejection"
+	}
+
+	// Out-of-range cluster_bits.
+	let badCluster = BuildMinimalQcow2Header(3u32, 25u32, 4096u64, "")
+	match ParseQcow2Header(badCluster.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected cluster_bits rejection"
+	}
+
+	// Truncated buffer.
+	let shortBuf = List[U8].New()
+	shortBuf.Push(0x51u8)
+	match ParseQcow2Header(shortBuf.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected short header rejection"
+	}
+}
+
+@Test
+fun TestValidateBackingChainSuccessAndFailClosedErrors(t: ^testing.Test) {
+	// Valid 3-layer chain: overlay -> mid -> base.
+	let readValid: (String) -> List[U8] ! backend.VmmError = (path: String) => {
+		if path == "vms/overlay.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, 1048576u64, "layers/mid.qcow2"))
+		}
+		if path == "vms/layers/mid.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, 1048576u64, "base.qcow2"))
+		}
+		if path == "vms/layers/base.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(2u32, 16u32, 1048576u64, ""))
+		}
+		.Err(backend.NewVmmError(.NotFound, "missing: " + path))
+	}
+	let chain = MustOk(ValidateBackingChain("vms/overlay.qcow2", readValid, 4))
+	t.Equal(chain.Len(), 3)
+	t.Equal(chain[0].backingFile, "layers/mid.qcow2")
+	t.Equal(chain[1].backingFile, "base.qcow2")
+	t.Equal(chain[2].backingFile, "")
+
+	// Excessive depth rejected.
+	match ValidateBackingChain("vms/overlay.qcow2", readValid, 2) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "expected maxDepth rejection"
+	}
+
+	// Path traversal '..' rejected.
+	let readTraversal: (String) -> List[U8] ! backend.VmmError = (path: String) => {
+		_ = path
+		.Ok(BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "../secret.qcow2"))
+	}
+	match ValidateBackingChain("vms/child.qcow2", readTraversal, 4) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected '..' traversal rejection"
+	}
+
+	// Absolute escape outside base dir rejected.
+	let readAbsEscape: (String) -> List[U8] ! backend.VmmError = (path: String) => {
+		_ = path
+		.Ok(BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "/etc/shadow"))
+	}
+	match ValidateBackingChain("/var/vms/child.qcow2", readAbsEscape, 4) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected absolute escape rejection"
+	}
+
+	// Cycle detection (A -> B -> A).
+	let readCycle: (String) -> List[U8] ! backend.VmmError = (path: String) => {
+		if path == "vms/a.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "b.qcow2"))
+		}
+		if path == "vms/b.qcow2" {
+			return .Ok(BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "a.qcow2"))
+		}
+		.Err(backend.NewVmmError(.NotFound, path))
+	}
+	match ValidateBackingChain("vms/a.qcow2", readCycle, 8) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidState)
+		.Ok(_) => panic "expected cycle rejection"
+	}
+
+	// Encrypted image (cryptMethod = LUKS) rejected fail-closed.
+	let readEncrypted: (String) -> List[U8] ! backend.VmmError = (path: String) => {
+		_ = path
+		let buf = BuildMinimalQcow2Header(3u32, 16u32, 4096u64, "")
+		buf.AsSlice()[35] = 2u8 // QCOW2_CRYPT_LUKS
+		.Ok(buf)
+	}
+	match ValidateBackingChain("vms/enc.qcow2", readEncrypted, 4) {
+		.Err(e) => t.Equal(e.kind, backend.VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "expected encrypted image rejection"
+	}
+}

@@ -1,0 +1,459 @@
+//! Pure-Lin QEMU Machine Protocol (QMP) JSON codec and session state machine.
+
+import std.json
+import vmm.backend
+
+/// Parsed QEMU QMP greeting banner (`{"QMP": {"version": ..., "capabilities": [...]}}`).
+pub struct QmpGreeting {
+	pub major: I64
+	pub minor: I64
+	pub micro: I64
+	pub package: String
+	pub capabilities: List[String]
+}
+
+def QmpGreeting {
+	/// Returns `true` if `cap` is advertised in the server greeting's `capabilities` list.
+	pub fun HasCapability(self, cap: String) -> Bool {
+		var i: I64 = 0
+		let n = self.capabilities.Len()
+		for i < n {
+			if self.capabilities[i] == cap {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}
+
+def QmpGreeting: ToString {
+	pub fun ToString(self) -> String {
+		"${self.major}.${self.minor}.${self.micro}"
+	}
+}
+
+/// Supported QMP commands encoded to single-line RFC 8259 JSON wire frames.
+pub enum QmpCommand {
+	QmpCapabilities
+	Stop
+	Cont
+	QueryStatus
+	QueryCpusFast
+	SaveVm(String)
+	LoadVm(String)
+	DelVm(String)
+	Screendump(String)
+	Quit
+}
+
+def QmpCommand {
+	/// Returns the canonical QMP `"execute"` command name.
+	pub fun ExecuteName(self) -> String {
+		match self {
+			.QmpCapabilities => "qmp_capabilities"
+			.Stop => "stop"
+			.Cont => "cont"
+			.QueryStatus => "query-status"
+			.QueryCpusFast => "query-cpus-fast"
+			.SaveVm(_) => "human-monitor-command"
+			.LoadVm(_) => "human-monitor-command"
+			.DelVm(_) => "human-monitor-command"
+			.Screendump(_) => "screendump"
+			.Quit => "quit"
+		}
+	}
+}
+
+/// Decoded payload of a QMP `query-status` response.
+pub struct QmpVmStatus {
+	pub running: Bool
+	pub singlestep: Bool
+	pub status: String
+}
+
+/// Decoded QMP server message (`return`, `error`, or asynchronous `event`).
+pub enum QmpResponse {
+	Return(String)
+	Error(String, String)
+	Event(String, String)
+}
+
+def QmpResponse {
+	/// Returns `true` if this response is a `return` reply.
+	pub fun IsReturn(self) -> Bool {
+		match self {
+			.Return(_) => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if this response is an `error` reply.
+	pub fun IsError(self) -> Bool {
+		match self {
+			.Error(_, _) => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if this response is an asynchronous `event`.
+	pub fun IsEvent(self) -> Bool {
+		match self {
+			.Event(_, _) => true
+			_ => false
+		}
+	}
+
+	/// Parses a `query-status` `Return` payload into `QmpVmStatus`.
+	pub fun ParseStatus(self) -> QmpVmStatus ! backend.VmmError {
+		match self {
+			.Return(payload) => ParseStatusPayload(payload)
+			.Error(cls, desc) => .Err(backend.NewVmmError(.DeviceError, "vmm.qmp: QMP error ${cls}: ${desc}"))
+			.Event(ev, _) => .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: expected status return, got event ${ev}"))
+		}
+	}
+
+	/// Parses a `query-cpus-fast` `Return` payload and returns the vCPU count.
+	pub fun ParseCpuCount(self) -> I64 ! backend.VmmError {
+		match self {
+			.Return(payload) => {
+				let v = match json.Parse(payload) {
+					.Ok(parsed) => parsed
+					.Err(e) => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: invalid cpu list JSON: ${e.message}"))
+				}
+				match v.AsArr() {
+					.Some(arr) => .Ok(arr.Len())
+					.None => .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: query-cpus-fast return must be JSON array"))
+				}
+			}
+			.Error(cls, desc) => .Err(backend.NewVmmError(.DeviceError, "vmm.qmp: QMP error ${cls}: ${desc}"))
+			.Event(ev, _) => .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: expected cpu list return, got event ${ev}"))
+		}
+	}
+}
+
+/// Lifecycle phase of a `QmpSession`.
+pub enum QmpSessionState {
+	AwaitingGreeting
+	Negotiating
+	Ready
+	Closed
+}
+
+def QmpSessionState: Eq, ToString {
+	pub fun Eq(self, other: QmpSessionState) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.AwaitingGreeting => 0u8
+			.Negotiating => 1u8
+			.Ready => 2u8
+			.Closed => 3u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.AwaitingGreeting => "awaiting_greeting"
+			.Negotiating => "negotiating"
+			.Ready => "ready"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Pure-Lin QMP protocol state machine tracking greeting, capability negotiation, and VM run state.
+pub struct QmpSession {
+	pub state: QmpSessionState
+	pub greeting: ?QmpGreeting
+	pub negotiated: Bool
+	pub running: Bool
+	pub statusText: String
+	pub pendingCommand: ?String
+	pub commandsSent: U64
+	pub eventsReceived: U64
+}
+
+def QmpSession {
+	/// Creates a fresh QMP session awaiting the server greeting banner.
+	pub fun New() -> QmpSession {
+		QmpSession{
+			state: .AwaitingGreeting
+			greeting: .None
+			negotiated: false
+			running: true
+			statusText: "unknown"
+			pendingCommand: .None
+			commandsSent: 0u64
+			eventsReceived: 0u64
+		}
+	}
+
+	/// Consumes the initial server greeting JSON line and advances to `Negotiating`.
+	pub fun OnGreeting(var self, line: String) -> QmpGreeting ! backend.VmmError {
+		if self.state != .AwaitingGreeting {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: greeting already processed"))
+		}
+		let g = try ParseQmpGreeting(line)
+		self.greeting = .Some(g)
+		self.state = .Negotiating
+		.Ok(g)
+	}
+
+	/// Validates session phase, encodes `cmd` to QMP JSON, and marks the command in-flight.
+	pub fun BeginCommand(var self, cmd: QmpCommand) -> String ! backend.VmmError {
+		if self.state == .AwaitingGreeting {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: cannot send command before server greeting"))
+		}
+		if self.state == .Closed {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: session is closed"))
+		}
+		match self.pendingCommand {
+			.Some(prev) => {
+				return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: command '${prev}' is still awaiting reply"))
+			}
+			.None => {}
+		}
+		let execName = cmd.ExecuteName()
+		if self.state == .Negotiating {
+			if execName != "qmp_capabilities" {
+				return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: must complete qmp_capabilities before '${execName}'"))
+			}
+		} else if execName == "qmp_capabilities" {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: capabilities already negotiated"))
+		}
+		let wire = try EncodeQmpCommand(cmd)
+		self.pendingCommand = .Some(execName)
+		self.commandsSent += 1u64
+		.Ok(wire)
+	}
+
+	/// Feeds an incoming QMP response or asynchronous event line into the session state machine.
+	pub fun OnResponse(var self, line: String) -> QmpResponse ! backend.VmmError {
+		if self.state == .AwaitingGreeting {
+			return .Err(backend.NewVmmError(.InvalidState, "vmm.qmp: received response before greeting"))
+		}
+		let resp = try ParseQmpResponse(line)
+		match resp {
+			.Event(evName, _) => {
+				self.eventsReceived += 1u64
+				if evName == "STOP" {
+					self.running = false
+					self.statusText = "paused"
+				} else if evName == "RESUME" {
+					self.running = true
+					self.statusText = "running"
+				} else if evName == "SHUTDOWN" {
+					self.running = false
+					self.statusText = "shutdown"
+				}
+			}
+			.Error(_, _) => {
+				self.pendingCommand = .None
+			}
+			.Return(payload) => {
+				let pending = self.pendingCommand
+				self.pendingCommand = .None
+				match pending {
+					.Some(cmdName) => {
+						if cmdName == "qmp_capabilities" {
+							self.negotiated = true
+							self.state = .Ready
+						} else if cmdName == "stop" {
+							self.running = false
+							self.statusText = "paused"
+						} else if cmdName == "cont" {
+							self.running = true
+							self.statusText = "running"
+						} else if cmdName == "query-status" {
+							match ParseStatusPayload(payload) {
+								.Ok(st) => {
+									self.running = st.running
+									self.statusText = st.status
+								}
+								.Err(_) => {}
+							}
+						} else if cmdName == "quit" {
+							self.running = false
+							self.statusText = "shutdown"
+							self.state = .Closed
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		.Ok(resp)
+	}
+}
+
+fun ValidateSafeSnapshotTag(tag: String) -> Unit ! backend.VmmError {
+	let n = tag.Len()
+	if n == 0 || n > 128 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: snapshot tag must be 1..128 ASCII characters"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = tag.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: snapshot tag contains disallowed character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ValidateSafePath(path: String) -> Unit ! backend.VmmError {
+	let n = path.Len()
+	if n == 0 || n > 1024 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: screendump filename must be 1..1024 bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b == b'\n' || b == b'\r' {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: screendump filename contains control byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseStatusPayload(payload: String) -> QmpVmStatus ! backend.VmmError {
+	let v = match json.Parse(payload) {
+		.Ok(parsed) => parsed
+		.Err(e) => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: invalid query-status JSON: ${e.message}"))
+	}
+	let running = match v.GetBool("running") {
+		.Some(b) => b
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: query-status missing boolean 'running'"))
+	}
+	let singlestep = v.GetBool("singlestep") ?? false
+	let status = match v.GetStr("status") {
+		.Some(s) => s
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: query-status missing string 'status'"))
+	}
+	.Ok(QmpVmStatus{ running: running; singlestep: singlestep; status: status })
+}
+
+/// Parses a QMP server greeting line into `QmpGreeting`.
+pub fun ParseQmpGreeting(line: String) -> QmpGreeting ! backend.VmmError {
+	let root = match json.Parse(line) {
+		.Ok(v) => v
+		.Err(e) => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: malformed greeting JSON: ${e.message}"))
+	}
+	let qmpObj = match root.Get("QMP") {
+		.Some(v) => v
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'QMP' object"))
+	}
+	let versionObj = match qmpObj.Get("version") {
+		.Some(v) => v
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'version' object"))
+	}
+	let qemuObj = match versionObj.Get("qemu") {
+		.Some(v) => v
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'version.qemu' object"))
+	}
+	let major = match qemuObj.GetInt("major") {
+		.Some(n) => n
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'qemu.major' integer"))
+	}
+	let minor = match qemuObj.GetInt("minor") {
+		.Some(n) => n
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'qemu.minor' integer"))
+	}
+	let micro = match qemuObj.GetInt("micro") {
+		.Some(n) => n
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'qemu.micro' integer"))
+	}
+	let pkg = versionObj.GetStr("package") ?? ""
+	let caps = List[String].New()
+	match qmpObj.GetArr("capabilities") {
+		.Some(arr) => {
+			var i: I64 = 0
+			let n = arr.Len()
+			for i < n {
+				match arr[i].AsStr() {
+					.Some(s) => caps.Push(s)
+					.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: capability entry must be string"))
+				}
+				i += 1
+			}
+		}
+		.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: greeting missing 'capabilities' array"))
+	}
+	.Ok(QmpGreeting{
+		major: major
+		minor: minor
+		micro: micro
+		package: pkg
+		capabilities: caps
+	})
+}
+
+/// Encodes a `QmpCommand` into a compact single-line RFC 8259 QMP JSON string.
+pub fun EncodeQmpCommand(cmd: QmpCommand) -> String ! backend.VmmError {
+	match cmd {
+		.QmpCapabilities => .Ok(#"{"execute":"qmp_capabilities"}"#)
+		.Stop => .Ok(#"{"execute":"stop"}"#)
+		.Cont => .Ok(#"{"execute":"cont"}"#)
+		.QueryStatus => .Ok(#"{"execute":"query-status"}"#)
+		.QueryCpusFast => .Ok(#"{"execute":"query-cpus-fast"}"#)
+		.Quit => .Ok(#"{"execute":"quit"}"#)
+		.SaveVm(tag) => {
+			try ValidateSafeSnapshotTag(tag)
+			let hmp = json.EscapeString("savevm " + tag)
+			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+		}
+		.LoadVm(tag) => {
+			try ValidateSafeSnapshotTag(tag)
+			let hmp = json.EscapeString("loadvm " + tag)
+			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+		}
+		.DelVm(tag) => {
+			try ValidateSafeSnapshotTag(tag)
+			let hmp = json.EscapeString("delvm " + tag)
+			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+		}
+		.Screendump(path) => {
+			try ValidateSafePath(path)
+			let esc = json.EscapeString(path)
+			.Ok(#"{"execute":"screendump","arguments":{"filename":""# + esc + "\"}}")
+		}
+	}
+}
+
+/// Parses a single QMP response or asynchronous event line into `QmpResponse`.
+pub fun ParseQmpResponse(line: String) -> QmpResponse ! backend.VmmError {
+	let root = match json.Parse(line) {
+		.Ok(v) => v
+		.Err(e) => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: malformed response JSON: ${e.message}"))
+	}
+	match root.Get("return") {
+		.Some(retVal) => return .Ok(.Return(retVal.Stringify()))
+		.None => {}
+	}
+	match root.Get("error") {
+		.Some(errVal) => {
+			let cls = errVal.GetStr("class") ?? "GenericError"
+			let desc = errVal.GetStr("desc") ?? ""
+			return .Ok(.Error(cls, desc))
+		}
+		.None => {}
+	}
+	match root.GetStr("event") {
+		.Some(evName) => {
+			let dataJson = match root.Get("data") {
+				.Some(d) => d.Stringify()
+				.None => "{}"
+			}
+			return .Ok(.Event(evName, dataJson))
+		}
+		.None => {}
+	}
+	.Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: JSON object has neither 'return', 'error', nor 'event'"))
+}

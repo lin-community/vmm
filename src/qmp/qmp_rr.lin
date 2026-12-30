@@ -1,0 +1,225 @@
+//! Pure-Lin deterministic `icount` Record/Replay (RR) checkpoint ledger and divergence comparator.
+
+import std.json
+import vmm.backend
+
+/// Single deterministic execution checkpoint tying a logical `step` and QEMU `icount`
+/// to an architectural register state digest (`regDigest`).
+pub struct IcountCheckpoint {
+	pub step: U64
+	pub icount: U64
+	pub regDigest: String
+}
+
+def IcountCheckpoint: Eq {
+	pub fun Eq(self, other: IcountCheckpoint) -> Bool {
+		self.step == other.step && self.icount == other.icount && self.regDigest == other.regDigest
+	}
+}
+
+/// Comparison result between a recorded golden `IcountLedger` and a replayed `IcountLedger`.
+pub enum IcountOutcome {
+	Matched
+	Diverged(U64, U64, String, String)
+}
+
+def IcountOutcome: Eq, ToString {
+	pub fun Eq(self, other: IcountOutcome) -> Bool {
+		match self {
+			.Matched => match other {
+				.Matched => true
+				_ => false
+			}
+			.Diverged(s1, ic1, exp1, act1) => match other {
+				.Diverged(s2, ic2, exp2, act2) => s1 == s2 && ic1 == ic2 && exp1 == exp2 && act1 == act2
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Matched => "matched"
+			.Diverged(step, icount, expected, actual) => {
+				"diverged(step=${step}, icount=${icount}, expected=${expected}, actual=${actual})"
+			}
+		}
+	}
+}
+
+def IcountOutcome {
+	/// Returns `true` when replay matched the recorded ledger at every checkpoint.
+	pub fun IsMatched(self) -> Bool {
+		match self {
+			.Matched => true
+			.Diverged(_, _, _, _) => false
+		}
+	}
+}
+
+/// Ordered sequence of deterministic `icount` checkpoints with JSON persistence and divergence detection.
+pub struct IcountLedger {
+	pub checkpoints: List[IcountCheckpoint]
+}
+
+def IcountLedger {
+	/// Creates an empty `IcountLedger`.
+	pub fun New() -> IcountLedger {
+		IcountLedger{ checkpoints: List[IcountCheckpoint].New() }
+	}
+
+	/// Returns the number of recorded checkpoints.
+	pub fun Len(self) -> I64 {
+		self.checkpoints.Len()
+	}
+
+	/// Appends a new checkpoint, enforcing strictly increasing `step`, monotonic `icount`,
+	/// and a non-empty `regDigest`.
+	pub fun Record(var self, step: U64, icount: U64, regDigest: String) -> Unit ! backend.VmmError {
+		if regDigest.Len() == 0 {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: icount checkpoint regDigest must be non-empty"))
+		}
+		let n = self.checkpoints.Len()
+		if n > 0 {
+			let prev = self.checkpoints[n - 1]
+			if step <= prev.step {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: icount checkpoint step must strictly increase"))
+			}
+			if icount < prev.icount {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: icount checkpoint icount must be monotonic"))
+			}
+		}
+		self.checkpoints.Push(IcountCheckpoint{ step: step; icount: icount; regDigest: regDigest })
+		.Ok(.())
+	}
+
+	/// Compares this recorded reference ledger against `other` (replay ledger) and reports
+	/// the first divergence point `(step, icount, expected, actual)`, or `Matched`.
+	pub fun Compare(self, other: IcountLedger) -> IcountOutcome {
+		let n1 = self.checkpoints.Len()
+		let n2 = other.checkpoints.Len()
+		let minLen = if n1 < n2 { n1 } else { n2 }
+		var i: I64 = 0
+		for i < minLen {
+			let a = self.checkpoints[i]
+			let b = other.checkpoints[i]
+			if a.step != b.step || a.icount != b.icount {
+				let exp = "step=${a.step},icount=${a.icount},digest=${a.regDigest}"
+				let act = "step=${b.step},icount=${b.icount},digest=${b.regDigest}"
+				return .Diverged(a.step, a.icount, exp, act)
+			}
+			if a.regDigest != b.regDigest {
+				return .Diverged(a.step, a.icount, a.regDigest, b.regDigest)
+			}
+			i += 1
+		}
+		if n1 > n2 {
+			let exp = self.checkpoints[minLen]
+			return .Diverged(exp.step, exp.icount, exp.regDigest, "<missing>")
+		}
+		if n2 > n1 {
+			let act = other.checkpoints[minLen]
+			return .Diverged(act.step, act.icount, "<missing>", act.regDigest)
+		}
+		.Matched
+	}
+
+	/// Encodes this ledger into deterministic RFC 8259 JSON.
+	pub fun EncodeJson(self) -> String {
+		let sb = StringBuilder.WithCapacity(64 + self.checkpoints.Len() * 64)
+		sb.Append(#"{"version":1,"checkpoints":["#)
+		var i: I64 = 0
+		let n = self.checkpoints.Len()
+		for i < n {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let cp = self.checkpoints[i]
+			let esc = json.EscapeString(cp.regDigest)
+			sb.Append(#"{"step":$#{cp.step},"icount":$#{cp.icount},"reg_digest":"$#{esc}"}"#)
+			i += 1
+		}
+		sb.Append("]}")
+		sb.Build()
+	}
+
+	/// Decodes a JSON-serialized `IcountLedger`, re-validating schema and monotonicity.
+	pub fun DecodeJson(src: String) -> IcountLedger ! backend.VmmError {
+		let root = match json.Parse(src) {
+			.Ok(v) => v
+			.Err(e) => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: invalid icount ledger JSON: ${e.message}"))
+		}
+		let ver = match root.GetInt("version") {
+			.Some(v) => v
+			.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: icount ledger missing integer 'version'"))
+		}
+		if ver != 1 {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: unsupported icount ledger version ${ver}"))
+		}
+		let arr = match root.GetArr("checkpoints") {
+			.Some(a) => a
+			.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: icount ledger missing 'checkpoints' array"))
+		}
+		var ledger = IcountLedger.New()
+		var i: I64 = 0
+		let n = arr.Len()
+		for i < n {
+			let item = arr[i]
+			let stepI = match item.GetInt("step") {
+				.Some(s) => s
+				.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: checkpoint missing integer 'step'"))
+			}
+			let icountI = match item.GetInt("icount") {
+				.Some(ic) => ic
+				.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: checkpoint missing integer 'icount'"))
+			}
+			if stepI < 0 || icountI < 0 {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: checkpoint step/icount must be non-negative"))
+			}
+			let digest = match item.GetStr("reg_digest") {
+				.Some(d) => d
+				.None => return .Err(backend.NewVmmError(.InvalidInput, "vmm.qmp: checkpoint missing string 'reg_digest'"))
+			}
+			try ledger.Record(stepI as U64, icountI as U64, digest)
+			i += 1
+		}
+		.Ok(ledger)
+	}
+}
+
+fun FnvMixU64(h: U64, v: U64) -> U64 {
+	var acc = h
+	var shift: U64 = 0u64
+	for shift < 64u64 {
+		let b = (v >> shift) & 0xFFu64
+		acc = (acc ^ b) * 1099511628211u64
+		shift += 8u64
+	}
+	acc
+}
+
+fun U64ToHex16(v: U64) -> String {
+	let digits = "0123456789abcdef"
+	let sb = StringBuilder.WithCapacity(16)
+	var shift: I64 = 60
+	for shift >= 0 {
+		let nib = ((v >> (shift as U64)) & 0xFu64) as I64
+		sb.AppendByte(digits.ByteAt(nib))
+		shift -= 4
+	}
+	sb.Build()
+}
+
+/// Computes a deterministic 16-hex-character FNV-1a digest over a `VcpuRegs` snapshot.
+pub fun ComputeRegsDigest(regs: backend.VcpuRegs) -> String {
+	var h: U64 = 14695981039346656037u64
+	h = FnvMixU64(h, regs.pc)
+	h = FnvMixU64(h, regs.sp)
+	h = FnvMixU64(h, regs.flags)
+	var i: I64 = 0
+	for i < 16 {
+		h = FnvMixU64(h, regs.gpr[i])
+		i += 1
+	}
+	U64ToHex16(h)
+}

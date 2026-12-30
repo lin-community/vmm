@@ -1,0 +1,442 @@
+//! Pure-Lin Mach-O 32/64 and Fat Universal Binary header reader with `LC_CODE_SIGNATURE` detection.
+
+import vmm.backend
+
+/// 32-bit little-endian Mach-O magic (`0xFEEDFACE`).
+pub const MH_MAGIC: U32 = 0xFEED_FACEu32
+
+/// 32-bit big-endian (byte-swapped) Mach-O magic (`0xCEFAEDFE`).
+pub const MH_CIGAM: U32 = 0xCEFA_EDFEu32
+
+/// 64-bit little-endian Mach-O magic (`0xFEEDFACF`).
+pub const MH_MAGIC_64: U32 = 0xFEED_FACFu32
+
+/// 64-bit big-endian (byte-swapped) Mach-O magic (`0xCFFAEDFE`).
+pub const MH_CIGAM_64: U32 = 0xCFFA_EDFEu32
+
+/// Fat Universal Binary big-endian magic (`0xCAFEBABE`).
+pub const FAT_MAGIC: U32 = 0xCAFE_BABEu32
+
+/// Fat Universal Binary byte-swapped magic (`0xBEBAFECA`).
+pub const FAT_CIGAM: U32 = 0xBEBA_FECAu32
+
+/// Mach-O load command ID for embedded code signature (`LC_CODE_SIGNATURE = 0x1d`).
+pub const LC_CODE_SIGNATURE: U32 = 0x0000_001Du32
+
+pub const CPU_TYPE_I386: U32 = 7u32
+pub const CPU_TYPE_X86_64: U32 = 0x0100_0007u32
+pub const CPU_TYPE_ARM: U32 = 12u32
+pub const CPU_TYPE_ARM64: U32 = 0x0100_000Cu32
+
+pub const MH_EXECUTE: U32 = 2u32
+pub const MH_DYLIB: U32 = 6u32
+
+const MACHO32_HDR_SIZE: I64 = 28
+const MACHO64_HDR_SIZE: I64 = 32
+const FAT_HDR_SIZE: I64 = 8
+const FAT_ARCH_SIZE: I64 = 20
+const MAX_FAT_SLICES: U32 = 32u32
+const MAX_LOAD_CMDS: U32 = 4096u32
+
+/// Decoded Mach-O CPU architecture.
+pub enum MachoCpuArch {
+	X86_64
+	Arm64
+	I386
+	Arm
+	Unknown(U32)
+}
+
+def MachoCpuArch: Eq, ToString {
+	pub fun Eq(self, other: MachoCpuArch) -> Bool {
+		match self {
+			.X86_64 => match other {
+				.X86_64 => true
+				_ => false
+			}
+			.Arm64 => match other {
+				.Arm64 => true
+				_ => false
+			}
+			.I386 => match other {
+				.I386 => true
+				_ => false
+			}
+			.Arm => match other {
+				.Arm => true
+				_ => false
+			}
+			.Unknown(a) => match other {
+				.Unknown(b) => a == b
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.X86_64 => "x86_64"
+			.Arm64 => "arm64"
+			.I386 => "i386"
+			.Arm => "arm"
+			.Unknown(raw) => "unknown(${raw})"
+		}
+	}
+}
+
+/// Metadata for a single thin Mach-O binary or an individual architecture slice inside a Fat binary.
+pub struct MachoSliceInfo {
+	pub arch: MachoCpuArch
+	pub cpuType: U32
+	pub cpuSubtype: U32
+	pub is64Bit: Bool
+	pub isBigEndian: Bool
+	pub fileType: U32
+	pub ncmds: U32
+	pub sizeOfCmds: U32
+	pub flags: U32
+	pub offset: U64
+	pub size: U64
+	pub hasCodeSignature: Bool
+}
+
+/// Parsed Mach-O thin or Fat Universal Binary summary.
+pub struct MachoInfo {
+	pub isFat: Bool
+	pub magic: U32
+	pub arch: MachoCpuArch
+	pub is64Bit: Bool
+	pub fileType: U32
+	pub ncmds: U32
+	pub hasCodeSignature: Bool
+	pub slices: List[MachoSliceInfo]
+}
+
+@Inline
+@NoGC
+fun ReadU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+@Inline
+@NoGC
+fun WriteU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+@Inline
+@NoGC
+fun ReadU32Endian(buf: Slice[U8], off: I64, bigEndian: Bool) -> U32 {
+	if bigEndian {
+		ReadU32Be(buf, off)
+	} else {
+		backend.ReadU32Le(buf, off)
+	}
+}
+
+fun CpuTypeToArch(cpuType: U32) -> MachoCpuArch {
+	if cpuType == CPU_TYPE_X86_64 {
+		.X86_64
+	} else if cpuType == CPU_TYPE_ARM64 {
+		.Arm64
+	} else if cpuType == CPU_TYPE_I386 {
+		.I386
+	} else if cpuType == CPU_TYPE_ARM {
+		.Arm
+	} else {
+		.Unknown(cpuType)
+	}
+}
+
+fun ArchToCpuType(arch: MachoCpuArch) -> U32 {
+	match arch {
+		.X86_64 => CPU_TYPE_X86_64
+		.Arm64 => CPU_TYPE_ARM64
+		.I386 => CPU_TYPE_I386
+		.Arm => CPU_TYPE_ARM
+		.Unknown(raw) => raw
+	}
+}
+
+/// Returns `true` if `bytes` begins with a recognized Mach-O 32/64 or Fat Universal magic value.
+pub fun IsMachoMagic(bytes: Slice[U8]) -> Bool {
+	if bytes.Len() < 4 {
+		return false
+	}
+	let le = backend.ReadU32Le(bytes, 0)
+	le == MH_MAGIC || le == MH_CIGAM || le == MH_MAGIC_64 || le == MH_CIGAM_64 || le == FAT_MAGIC || le == FAT_CIGAM
+}
+
+fun ParseThinSlice(bytes: Slice[U8], sliceOffset: U64, sliceSize: U64) -> MachoSliceInfo ! backend.VmmError {
+	let n = bytes.Len()
+	if n < MACHO32_HDR_SIZE {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: Mach-O slice shorter than 28-byte header"))
+	}
+	let magicLe = backend.ReadU32Le(bytes, 0)
+	var is64Bit = false
+	var isBigEndian = false
+	if magicLe == MH_MAGIC {
+		is64Bit = false
+		isBigEndian = false
+	} else if magicLe == MH_CIGAM {
+		is64Bit = false
+		isBigEndian = true
+	} else if magicLe == MH_MAGIC_64 {
+		is64Bit = true
+		isBigEndian = false
+	} else if magicLe == MH_CIGAM_64 {
+		is64Bit = true
+		isBigEndian = true
+	} else {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: unrecognized thin Mach-O magic"))
+	}
+
+	let hdrSize = if is64Bit {
+		MACHO64_HDR_SIZE
+	} else {
+		MACHO32_HDR_SIZE
+	}
+	if n < hdrSize {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: Mach-O 64-bit slice shorter than 32-byte header"))
+	}
+
+	let cpuType = ReadU32Endian(bytes, 4, isBigEndian)
+	let cpuSubtype = ReadU32Endian(bytes, 8, isBigEndian)
+	let fileType = ReadU32Endian(bytes, 12, isBigEndian)
+	let ncmds = ReadU32Endian(bytes, 16, isBigEndian)
+	let sizeOfCmds = ReadU32Endian(bytes, 20, isBigEndian)
+	let flags = ReadU32Endian(bytes, 24, isBigEndian)
+
+	if ncmds > MAX_LOAD_CMDS {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: Mach-O ncmds ${ncmds} exceeds limit"))
+	}
+	if !backend.RangeWithinU64(n as U64, hdrSize as U64, sizeOfCmds as U64) {
+		return .Err(backend.NewVmmError(.OutOfBounds, "vmm.boot: Mach-O load commands extend past slice bounds"))
+	}
+
+	var hasCodeSig = false
+	var cmdOff: U64 = hdrSize as U64
+	let cmdsEnd: U64 = hdrSize as U64 + sizeOfCmds as U64
+	var i: U32 = 0u32
+	for i < ncmds {
+		if !backend.RangeWithinU64(cmdsEnd, cmdOff, 8u64) {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.boot: truncated Mach-O load command header"))
+		}
+		let cmd = ReadU32Endian(bytes, cmdOff as I64, isBigEndian)
+		let cmdSize = ReadU32Endian(bytes, cmdOff as I64 + 4, isBigEndian)
+		if cmdSize < 8u32 || !backend.RangeWithinU64(cmdsEnd, cmdOff, cmdSize as U64) {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: invalid Mach-O load command size ${cmdSize}"))
+		}
+		if cmd == LC_CODE_SIGNATURE {
+			hasCodeSig = true
+		}
+		cmdOff += cmdSize as U64
+		i += 1u32
+	}
+
+	.Ok(MachoSliceInfo{
+		arch: CpuTypeToArch(cpuType)
+		cpuType: cpuType
+		cpuSubtype: cpuSubtype
+		is64Bit: is64Bit
+		isBigEndian: isBigEndian
+		fileType: fileType
+		ncmds: ncmds
+		sizeOfCmds: sizeOfCmds
+		flags: flags
+		offset: sliceOffset
+		size: sliceSize
+		hasCodeSignature: hasCodeSig
+	})
+}
+
+/// Parses a Mach-O 32/64 thin binary or Fat Universal Binary header and scans load commands
+/// for `LC_CODE_SIGNATURE` (`0x1d`).
+pub fun ParseMachoHeader(bytes: Slice[U8]) -> MachoInfo ! backend.VmmError {
+	let n = bytes.Len()
+	if n < 4 {
+		return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: Mach-O buffer shorter than 4-byte magic"))
+	}
+	let magicLe = backend.ReadU32Le(bytes, 0)
+	let magicBe = ReadU32Be(bytes, 0)
+
+	// Fat Universal Binary: on disk big-endian [CA FE BA BE] -> magicBe == FAT_MAGIC, magicLe == FAT_CIGAM.
+	if magicBe == FAT_MAGIC || magicLe == FAT_MAGIC {
+		let fatBe = magicBe == FAT_MAGIC
+		if n < FAT_HDR_SIZE {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: Fat Mach-O shorter than 8-byte header"))
+		}
+		let nfat = ReadU32Endian(bytes, 4, fatBe)
+		if nfat == 0u32 || nfat > MAX_FAT_SLICES {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.boot: invalid Fat Mach-O slice count ${nfat}"))
+		}
+		let tableBytes = nfat as U64 * FAT_ARCH_SIZE as U64
+		if !backend.RangeWithinU64(n as U64, FAT_HDR_SIZE as U64, tableBytes) {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.boot: Fat Mach-O arch table exceeds buffer"))
+		}
+		let slices = List[MachoSliceInfo].WithCapacity(nfat as I64)
+		var anyCodeSig = false
+		var i: U32 = 0u32
+		for i < nfat {
+			let entryOff = FAT_HDR_SIZE + i as I64 * FAT_ARCH_SIZE
+			let sliceOff = ReadU32Endian(bytes, entryOff + 8, fatBe) as U64
+			let sliceSz = ReadU32Endian(bytes, entryOff + 12, fatBe) as U64
+			if sliceSz < MACHO32_HDR_SIZE as U64 || !backend.RangeWithinU64(n as U64, sliceOff, sliceSz) {
+				return .Err(backend.NewVmmError(.OutOfBounds, "vmm.boot: Fat Mach-O slice out of bounds"))
+			}
+			let start = sliceOff as I64
+			let end = start + sliceSz as I64
+			let sliceInfo = try ParseThinSlice(bytes[start..end], sliceOff, sliceSz)
+			if sliceInfo.hasCodeSignature {
+				anyCodeSig = true
+			}
+			slices.Push(sliceInfo)
+			i += 1u32
+		}
+		let primary = slices[0]
+		return .Ok(MachoInfo{
+			isFat: true
+			magic: if fatBe { FAT_MAGIC } else { FAT_CIGAM }
+			arch: primary.arch
+			is64Bit: primary.is64Bit
+			fileType: primary.fileType
+			ncmds: primary.ncmds
+			hasCodeSignature: anyCodeSig
+			slices: slices
+		})
+	}
+
+	let thin = try ParseThinSlice(bytes, 0u64, n as U64)
+	let slices = List[MachoSliceInfo].WithCapacity(1)
+	slices.Push(thin)
+	.Ok(MachoInfo{
+		isFat: false
+		magic: magicLe
+		arch: thin.arch
+		is64Bit: thin.is64Bit
+		fileType: thin.fileType
+		ncmds: thin.ncmds
+		hasCodeSignature: thin.hasCodeSignature
+		slices: slices
+	})
+}
+
+/// Builds a deterministic minimal 64-bit Mach-O binary header (LE or BE) with optional `LC_CODE_SIGNATURE`.
+pub fun BuildMinimalMacho64(arch: MachoCpuArch, fileType: U32, bigEndian: Bool, withCodeSig: Bool) -> List[U8] {
+	let cmdBytes: I64 = if withCodeSig { 16 } else { 0 }
+	let total = MACHO64_HDR_SIZE + cmdBytes
+	let out = List[U8].WithCapacity(total)
+	var z: I64 = 0
+	for z < total {
+		out.Push(0u8)
+		z += 1
+	}
+	let buf = out.AsSlice()
+	let magic = if bigEndian { MH_CIGAM_64 } else { MH_MAGIC_64 }
+	backend.WriteU32Le(buf, 0, magic)
+	let cpuType = ArchToCpuType(arch)
+	if bigEndian {
+		WriteU32Be(buf, 4, cpuType)
+		WriteU32Be(buf, 12, fileType)
+		WriteU32Be(buf, 16, if withCodeSig { 1u32 } else { 0u32 })
+		WriteU32Be(buf, 20, cmdBytes as U32)
+		if withCodeSig {
+			WriteU32Be(buf, MACHO64_HDR_SIZE, LC_CODE_SIGNATURE)
+			WriteU32Be(buf, MACHO64_HDR_SIZE + 4, 16u32)
+		}
+	} else {
+		backend.WriteU32Le(buf, 4, cpuType)
+		backend.WriteU32Le(buf, 12, fileType)
+		backend.WriteU32Le(buf, 16, if withCodeSig { 1u32 } else { 0u32 })
+		backend.WriteU32Le(buf, 20, cmdBytes as U32)
+		if withCodeSig {
+			backend.WriteU32Le(buf, MACHO64_HDR_SIZE, LC_CODE_SIGNATURE)
+			backend.WriteU32Le(buf, MACHO64_HDR_SIZE + 4, 16u32)
+		}
+	}
+	out
+}
+
+/// Builds a deterministic minimal 32-bit little-endian Mach-O binary header with optional `LC_CODE_SIGNATURE`.
+pub fun BuildMinimalMacho32(arch: MachoCpuArch, fileType: U32, withCodeSig: Bool) -> List[U8] {
+	let cmdBytes: I64 = if withCodeSig { 16 } else { 0 }
+	let total = MACHO32_HDR_SIZE + cmdBytes
+	let out = List[U8].WithCapacity(total)
+	var z: I64 = 0
+	for z < total {
+		out.Push(0u8)
+		z += 1
+	}
+	let buf = out.AsSlice()
+	backend.WriteU32Le(buf, 0, MH_MAGIC)
+	backend.WriteU32Le(buf, 4, ArchToCpuType(arch))
+	backend.WriteU32Le(buf, 12, fileType)
+	backend.WriteU32Le(buf, 16, if withCodeSig { 1u32 } else { 0u32 })
+	backend.WriteU32Le(buf, 20, cmdBytes as U32)
+	if withCodeSig {
+		backend.WriteU32Le(buf, MACHO32_HDR_SIZE, LC_CODE_SIGNATURE)
+		backend.WriteU32Le(buf, MACHO32_HDR_SIZE + 4, 16u32)
+	}
+	out
+}
+
+/// Packs one or more thin Mach-O slices into a standard big-endian Fat Universal Binary (`0xCAFEBABE`).
+pub fun BuildMinimalFatMacho(slices: List[List[U8]]) -> List[U8] {
+	let count = slices.Len()
+	let headerTotal = FAT_HDR_SIZE + count * FAT_ARCH_SIZE
+	var total = headerTotal
+	var i: I64 = 0
+	for i < count {
+		total += slices[i].Len()
+		i += 1
+	}
+	let out = List[U8].WithCapacity(total)
+	var z: I64 = 0
+	for z < headerTotal {
+		out.Push(0u8)
+		z += 1
+	}
+	let hdr = out.AsSlice()
+	WriteU32Be(hdr, 0, FAT_MAGIC)
+	WriteU32Be(hdr, 4, count as U32)
+
+	var curOff = headerTotal as U32
+	i = 0
+	for i < count {
+		let sl = slices[i].AsSlice()
+		let entryOff = FAT_HDR_SIZE + i * FAT_ARCH_SIZE
+		let magicLe = if sl.Len() >= 4 {
+			backend.ReadU32Le(sl, 0)
+		} else {
+			0u32
+		}
+		let slBe = magicLe == MH_CIGAM || magicLe == MH_CIGAM_64
+		let cpuType = if sl.Len() >= 8 {
+			ReadU32Endian(sl, 4, slBe)
+		} else {
+			0u32
+		}
+		let cpuSub = if sl.Len() >= 12 {
+			ReadU32Endian(sl, 8, slBe)
+		} else {
+			0u32
+		}
+		WriteU32Be(hdr, entryOff, cpuType)
+		WriteU32Be(hdr, entryOff + 4, cpuSub)
+		WriteU32Be(hdr, entryOff + 8, curOff)
+		WriteU32Be(hdr, entryOff + 12, sl.Len() as U32)
+		WriteU32Be(hdr, entryOff + 16, 12u32) // 4096-byte align exponent
+		curOff += sl.Len() as U32
+		i += 1
+	}
+	i = 0
+	for i < count {
+		out.AppendSlice(slices[i].AsSlice())
+		i += 1
+	}
+	out
+}
