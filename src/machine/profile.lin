@@ -126,34 +126,30 @@ pub fun FindVmProfile(name: String) -> ?VmProfile {
 /// Renders the built-in VM profile catalog as a compact RFC 8259 JSON array.
 pub fun RenderProfilesJson() -> String {
 	let profiles = BuiltinVmProfiles()
-	let sb = StringBuilder.WithCapacity(768)
-	sb.AppendByte(b'[')
-	var i: I64 = 0
 	let n = profiles.Len()
+	var enc = json.Encoder.WithCapacity(768)
+	_ = enc.BeginSeq(n)
+	var i: I64 = 0
 	for i < n {
-		if i > 0 {
-			sb.AppendByte(b',')
-		}
 		let p = profiles[i]
-		let nameEsc = json.EscapeString(p.name)
-		let osEsc = json.EscapeString(p.osFamily)
-		let archEsc = json.EscapeString(p.arch)
-		let accelEsc = json.EscapeString(p.accel.ToString())
-		let dispEsc = json.EscapeString(p.display)
-		let descEsc = json.EscapeString(p.description)
-		let appleFlag = if p.requiresAppleHardwareNote {
-			"true"
-		} else {
-			"false"
-		}
-		sb.Append(#"{"name":"$#{nameEsc}","os_family":"$#{osEsc}","arch":"$#{archEsc}","accel":"$#{accelEsc}","#)
-		sb.Append(#""cpus":$#{p.cpus},"memory_mib":$#{p.memoryMiB},"disk_gib":$#{p.diskGiB},"#)
-		sb.Append(#""min_disk_free_gib":$#{p.minDiskFreeGiB},"display":"$#{dispEsc}","#)
-		sb.Append(#""description":"$#{descEsc}","requires_apple_hardware_note":$#{appleFlag}}"#)
+		_ = enc.BeginSeqElem(i)
+		_ = enc.BeginStruct("VmProfile", 11)
+		_ = enc.WriteFieldString(0, "name", p.name)
+		_ = enc.WriteFieldString(1, "os_family", p.osFamily)
+		_ = enc.WriteFieldString(2, "arch", p.arch)
+		_ = enc.WriteFieldString(3, "accel", p.accel.ToString())
+		_ = enc.WriteFieldU64(4, "cpus", p.cpus as U64)
+		_ = enc.WriteFieldU64(5, "memory_mib", p.memoryMiB)
+		_ = enc.WriteFieldU64(6, "disk_gib", p.diskGiB)
+		_ = enc.WriteFieldU64(7, "min_disk_free_gib", p.minDiskFreeGiB)
+		_ = enc.WriteFieldString(8, "display", p.display)
+		_ = enc.WriteFieldString(9, "description", p.description)
+		_ = enc.WriteFieldBool(10, "requires_apple_hardware_note", p.requiresAppleHardwareNote)
+		_ = enc.EndStruct()
 		i += 1
 	}
-	sb.AppendByte(b']')
-	sb.Build()
+	_ = enc.EndSeq()
+	enc.Finish()
 }
 
 fun NormalizeOs(os: String) -> String {

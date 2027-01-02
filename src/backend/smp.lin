@@ -1,0 +1,302 @@
+//! Additive SMP multi-vCPU DIP trait interface (`SmpHypervisorBackend`), topology descriptor,
+//! IPI messaging, and offline `MockHypervisorBackend` implementation (`0 unsafe`).
+
+/// Maximum queued inter-processor interrupts per vCPU (fail-closed DoS cap).
+pub const MAX_PENDING_IPIS: I64 = 64
+
+/// Lifecycle state of an individual virtual CPU in an SMP virtual machine.
+pub enum VcpuState {
+	Created
+	Running
+	Halted
+	WaitingIpi
+	Stopped
+}
+
+def VcpuState: Eq, ToString {
+	pub fun Eq(self, other: VcpuState) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Created => 0u8
+			.Running => 1u8
+			.Halted => 2u8
+			.WaitingIpi => 3u8
+			.Stopped => 4u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Created => "created"
+			.Running => "running"
+			.Halted => "halted"
+			.WaitingIpi => "waiting_ipi"
+			.Stopped => "stopped"
+		}
+	}
+}
+
+/// Declarative SMP CPU topology (sockets × coresPerSocket × threadsPerCore).
+pub struct VcpuTopology {
+	pub sockets: U32
+	pub coresPerSocket: U32
+	pub threadsPerCore: U32
+}
+
+def VcpuTopology {
+	/// Builds a single-socket symmetric topology with `vcpuCount` cores and 1 thread/core.
+	pub fun Symmetric(vcpuCount: U32) -> VcpuTopology {
+		VcpuTopology{ sockets: 1u32; coresPerSocket: vcpuCount; threadsPerCore: 1u32 }
+	}
+
+	/// Computes total logical vCPUs using overflow-checked 64-bit arithmetic, returning `0` on overflow.
+	@Inline
+	@NoGC
+	pub fun TotalVcpus(self) -> U32 {
+		let sc = self.sockets as U64 * self.coresPerSocket as U64
+		let total = sc * self.threadsPerCore as U64
+		if total > 0xFFFF_FFFFu64 {
+			return 0u32
+		}
+		total as U32
+	}
+
+	/// Validates non-zero dimensions and ensures total vCPUs fits within `maxVcpus`.
+	pub fun Validate(self, maxVcpus: I32) -> Unit ! VmmError {
+		if maxVcpus <= 0i32 {
+			return .Err(NewVmmError(.InvalidInput, "vmm.backend: maxVcpus must be > 0"))
+		}
+		if self.sockets == 0u32 || self.coresPerSocket == 0u32 || self.threadsPerCore == 0u32 {
+			return .Err(NewVmmError(.InvalidInput, "vmm.backend: SMP topology dimensions must be non-zero"))
+		}
+		let sc = self.sockets as U64 * self.coresPerSocket as U64
+		let total = sc * self.threadsPerCore as U64
+		if total == 0u64 || total > maxVcpus as U64 {
+			return .Err(NewVmmError(.OutOfBounds, "vmm.backend: SMP topology exceeds backend maxVcpus"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Inter-processor interrupt (IPI) delivered between vCPUs inside a VM.
+pub struct IpiMessage {
+	pub sourceVcpu: U32
+	pub targetVcpu: U32
+	pub vector: U32
+	pub broadcast: Bool
+}
+
+def IpiMessage {
+	/// Creates a targeted unicast IPI from `sourceVcpu` to `targetVcpu`.
+	pub fun Unicast(sourceVcpu: U32, targetVcpu: U32, vector: U32) -> IpiMessage {
+		IpiMessage{
+			sourceVcpu: sourceVcpu
+			targetVcpu: targetVcpu
+			vector: vector
+			broadcast: false
+		}
+	}
+
+	/// Creates a broadcast IPI from `sourceVcpu` to all other vCPUs in the VM.
+	pub fun Broadcast(sourceVcpu: U32, vector: U32) -> IpiMessage {
+		IpiMessage{
+			sourceVcpu: sourceVcpu
+			targetVcpu: 0u32
+			vector: vector
+			broadcast: true
+		}
+	}
+}
+
+/// Static SMP capabilities advertised by an `SmpHypervisorBackend`.
+pub struct SmpCapabilities {
+	pub maxVcpus: U32
+	pub supportsIpi: Bool
+	pub supportsVcpuKick: Bool
+	pub supportsAffinity: Bool
+}
+
+/// Additive companion DIP trait for SMP multi-vCPU coordination.
+/// Preserves the frozen `HypervisorBackend` contract while enabling multi-vCPU scheduling,
+/// asynchronous vCPU kicks, IPI delivery, and host-CPU affinity pinning.
+pub trait SmpHypervisorBackend {
+	/// Reports backend SMP capability limits.
+	pub fun SmpCapabilities(self) -> SmpCapabilities
+
+	/// Returns the number of vCPUs currently instantiated in `vmId`.
+	pub fun VcpuCount(self, vmId: U32) -> U32 ! VmmError
+
+	/// Returns the current lifecycle state of `vcpuId`.
+	pub fun GetVcpuState(self, vmId: U32, vcpuId: U32) -> VcpuState ! VmmError
+
+	/// Asynchronously kicks `vcpuId` out of guest execution or idle state (`VcpuExit.Interrupted`).
+	pub fun KickVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError
+
+	/// Delivers an IPI (unicast or broadcast excluding sender), returning number of recipients.
+	pub fun SendIpi(var self, vmId: U32, msg: IpiMessage) -> U32 ! VmmError
+
+	/// Drains and returns all pending IPIs queued for `vcpuId`.
+	pub fun DrainPendingIpis(var self, vmId: U32, vcpuId: U32) -> List[IpiMessage] ! VmmError
+
+	/// Pins `vcpuId` to the host CPU bitmask `hostCpuMask` (must be non-zero).
+	pub fun SetVcpuAffinity(var self, vmId: U32, vcpuId: U32, hostCpuMask: U64) -> Unit ! VmmError
+}
+
+def MockHypervisorBackend {
+	/// Returns the currently configured host CPU affinity mask for `vcpuId`.
+	pub fun GetVcpuAffinity(self, vmId: U32, vcpuId: U32) -> U64 ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		let cpuIdx = self.FindVcpuIndex(vmIdx, vcpuId)
+		if cpuIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vcpu not found"))
+		}
+		.Ok(self.vms[vmIdx].vcpus[cpuIdx].affinityMask)
+	}
+}
+
+def MockHypervisorBackend: SmpHypervisorBackend {
+	pub fun SmpCapabilities(self) -> SmpCapabilities {
+		SmpCapabilities{
+			maxVcpus: 16u32
+			supportsIpi: true
+			supportsVcpuKick: true
+			supportsAffinity: true
+		}
+	}
+
+	pub fun VcpuCount(self, vmId: U32) -> U32 ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		.Ok(self.vms[vmIdx].vcpus.Len() as U32)
+	}
+
+	pub fun GetVcpuState(self, vmId: U32, vcpuId: U32) -> VcpuState ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		let cpuIdx = self.FindVcpuIndex(vmIdx, vcpuId)
+		if cpuIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vcpu not found"))
+		}
+		.Ok(self.vms[vmIdx].vcpus[cpuIdx].state)
+	}
+
+	pub fun KickVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		let cpuIdx = self.FindVcpuIndex(vmIdx, vcpuId)
+		if cpuIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vcpu not found"))
+		}
+		var cpu = self.vms[vmIdx].vcpus[cpuIdx]
+		if cpu.state == .Stopped {
+			return .Err(NewVmmError(.InvalidState, "vmm.backend: cannot kick stopped vcpu"))
+		}
+		cpu.pendingKick = true
+		if cpu.state == .Halted || cpu.state == .WaitingIpi {
+			cpu.state = .Running
+		}
+		self.vms[vmIdx].vcpus[cpuIdx] = cpu
+		.Ok(.())
+	}
+
+	pub fun SendIpi(var self, vmId: U32, msg: IpiMessage) -> U32 ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		if self.FindVcpuIndex(vmIdx, msg.sourceVcpu) < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: source vcpu not found"))
+		}
+		if !msg.broadcast {
+			let dstIdx = self.FindVcpuIndex(vmIdx, msg.targetVcpu)
+			if dstIdx < 0 {
+				return .Err(NewVmmError(.NotFound, "vmm.backend: target vcpu not found"))
+			}
+			var dst = self.vms[vmIdx].vcpus[dstIdx]
+			if dst.pendingIpis.Len() >= MAX_PENDING_IPIS {
+				return .Err(NewVmmError(.CapacityFull, "vmm.backend: target vcpu IPI queue full"))
+			}
+			dst.pendingIpis.Push(msg)
+			if dst.state == .Halted || dst.state == .WaitingIpi {
+				dst.state = .Running
+			}
+			self.vms[vmIdx].vcpus[dstIdx] = dst
+			return .Ok(1u32)
+		}
+		let total = self.vms[vmIdx].vcpus.Len()
+		var i: I64 = 0
+		for i < total {
+			if self.vms[vmIdx].vcpus[i].id != msg.sourceVcpu &&
+					self.vms[vmIdx].vcpus[i].pendingIpis.Len() >= MAX_PENDING_IPIS {
+				return .Err(NewVmmError(.CapacityFull, "vmm.backend: broadcast IPI queue full on peer vcpu"))
+			}
+			i += 1
+		}
+		var delivered: U32 = 0u32
+		i = 0
+		for i < total {
+			var dst = self.vms[vmIdx].vcpus[i]
+			if dst.id != msg.sourceVcpu && dst.state != .Stopped {
+				dst.pendingIpis.Push(IpiMessage{
+					sourceVcpu: msg.sourceVcpu
+					targetVcpu: dst.id
+					vector: msg.vector
+					broadcast: true
+				})
+				if dst.state == .Halted || dst.state == .WaitingIpi {
+					dst.state = .Running
+				}
+				self.vms[vmIdx].vcpus[i] = dst
+				delivered += 1u32
+			}
+			i += 1
+		}
+		.Ok(delivered)
+	}
+
+	pub fun DrainPendingIpis(var self, vmId: U32, vcpuId: U32) -> List[IpiMessage] ! VmmError {
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		let cpuIdx = self.FindVcpuIndex(vmIdx, vcpuId)
+		if cpuIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vcpu not found"))
+		}
+		var cpu = self.vms[vmIdx].vcpus[cpuIdx]
+		let out = cpu.pendingIpis
+		cpu.pendingIpis = []
+		self.vms[vmIdx].vcpus[cpuIdx] = cpu
+		.Ok(out)
+	}
+
+	pub fun SetVcpuAffinity(var self, vmId: U32, vcpuId: U32, hostCpuMask: U64) -> Unit ! VmmError {
+		if hostCpuMask == 0u64 {
+			return .Err(NewVmmError(.InvalidInput, "vmm.backend: hostCpuMask must be non-zero"))
+		}
+		let vmIdx = self.FindVmIndex(vmId)
+		if vmIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vm not found"))
+		}
+		let cpuIdx = self.FindVcpuIndex(vmIdx, vcpuId)
+		if cpuIdx < 0 {
+			return .Err(NewVmmError(.NotFound, "vmm.backend: vcpu not found"))
+		}
+		var cpu = self.vms[vmIdx].vcpus[cpuIdx]
+		cpu.affinityMask = hostCpuMask
+		self.vms[vmIdx].vcpus[cpuIdx] = cpu
+		.Ok(.())
+	}
+}

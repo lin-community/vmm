@@ -1,0 +1,155 @@
+//! Deterministic round-robin SMP multi-vCPU scheduler over `MicroVm` (`0 unsafe`).
+
+import fs_bare
+import net_bare
+import vmm.backend
+
+/// Aggregate execution report produced by `RunSmpRoundRobin`.
+pub struct SmpRunReport {
+	pub vcpuReports: List[VmRunReport]
+	pub totalExits: U64
+	pub totalIpisDrained: U64
+	pub roundsExecuted: U64
+	pub allStopped: Bool
+}
+
+fun MergeVcpuReport(base: VmRunReport, delta: VmRunReport) -> VmRunReport {
+	VmRunReport{
+		stopReason: delta.stopReason
+		exitsHandled: base.exitsHandled + delta.exitsHandled
+		mmioReads: base.mmioReads + delta.mmioReads
+		mmioWrites: base.mmioWrites + delta.mmioWrites
+		ioIns: base.ioIns + delta.ioIns
+		ioOuts: base.ioOuts + delta.ioOuts
+		irqsInjected: base.irqsInjected + delta.irqsInjected
+		irqWindows: base.irqWindows + delta.irqWindows
+		interrupts: base.interrupts + delta.interrupts
+	}
+}
+
+/// Runs a set of vCPUs in deterministic round-robin quanta of `quantumExits` exits for up to
+/// `maxRounds` rounds, draining pending IPIs per vCPU and stopping once every vCPU reaches
+/// `Halted` or `Stopped` (or `maxRounds` is exhausted).
+pub fun RunSmpRoundRobin[B, D, N](
+	var vm: MicroVm[B, D, N],
+	vcpuIds: List[U32],
+	quantumExits: U64,
+	maxRounds: U64,
+) -> SmpRunReport ! backend.VmmError where B: backend.HypervisorBackend, B: backend.SmpHypervisorBackend, D: fs_bare.BlockDevice, N: net_bare.NetDevice {
+	let n = vcpuIds.Len()
+	if vm.destroyed {
+		return .Err(backend.NewVmmError(.InvalidState, "vmm.machine: cannot run SMP on destroyed VM"))
+	}
+	if n == 0 || quantumExits == 0u64 || maxRounds == 0u64 {
+		return .Err(backend.NewVmmError(
+			.InvalidInput,
+			"vmm.machine: SMP run requires non-empty vcpuIds and positive quantum/rounds",
+		))
+	}
+	var i: I64 = 0
+	for i < n {
+		var j = i + 1
+		for j < n {
+			if vcpuIds[i] == vcpuIds[j] {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.machine: duplicate vcpuId in SMP run list"))
+			}
+			j += 1
+		}
+		i += 1
+	}
+
+	let reports = List[VmRunReport].WithCapacity(n)
+	let done = List[Bool].WithCapacity(n)
+	i = 0
+	for i < n {
+		reports.Push(VmRunReport{
+			stopReason: .StepLimit
+			exitsHandled: 0u64
+			mmioReads: 0u64
+			mmioWrites: 0u64
+			ioIns: 0u64
+			ioOuts: 0u64
+			irqsInjected: 0u64
+			irqWindows: 0u64
+			interrupts: 0u64
+		})
+		done.Push(false)
+		i += 1
+	}
+
+	var totalExits: U64 = 0u64
+	var totalIpisDrained: U64 = 0u64
+	var roundsExecuted: U64 = 0u64
+
+	for roundsExecuted < maxRounds {
+		var activeInRound: I64 = 0
+		i = 0
+		for i < n {
+			let cpuId = vcpuIds[i]
+			let ipis = try vm.backend.DrainPendingIpis(vm.vmId, cpuId)
+			if ipis.Len() > 0 {
+				totalIpisDrained += ipis.Len() as U64
+				if done[i] {
+					let st = try vm.backend.GetVcpuState(vm.vmId, cpuId)
+					if st == .Running {
+						done[i] = false
+					}
+				}
+			}
+			if done[i] {
+				i += 1
+				continue
+			}
+			let st = try vm.backend.GetVcpuState(vm.vmId, cpuId)
+			if st == .Stopped {
+				done[i] = true
+				i += 1
+				continue
+			}
+			activeInRound += 1
+			let stepRep = try vm.RunVcpu(cpuId, quantumExits)
+			totalExits += stepRep.exitsHandled
+			reports[i] = MergeVcpuReport(reports[i], stepRep)
+			if stepRep.stopReason == .Halted || stepRep.stopReason == .Shutdown {
+				done[i] = true
+			}
+			i += 1
+		}
+		if activeInRound == 0 {
+			return .Ok(SmpRunReport{
+				vcpuReports: reports
+				totalExits: totalExits
+				totalIpisDrained: totalIpisDrained
+				roundsExecuted: roundsExecuted
+				allStopped: true
+			})
+		}
+		roundsExecuted += 1u64
+		var allDone = true
+		i = 0
+		for i < n {
+			if !done[i] {
+				allDone = false
+				break
+			}
+			i += 1
+		}
+		if allDone {
+			return .Ok(SmpRunReport{
+				vcpuReports: reports
+				totalExits: totalExits
+				totalIpisDrained: totalIpisDrained
+				roundsExecuted: roundsExecuted
+				allStopped: true
+			})
+		}
+	}
+
+	.Ok(SmpRunReport{
+		vcpuReports: reports
+		totalExits: totalExits
+		totalIpisDrained: totalIpisDrained
+		roundsExecuted: roundsExecuted
+		allStopped: false
+	})
+}

@@ -54,6 +54,10 @@ struct MockVcpu {
 	awaitingMmioRead: Bool
 	awaitingIoIn: Bool
 	stepsExecuted: U64
+	state: VcpuState
+	pendingKick: Bool
+	pendingIpis: List[IpiMessage]
+	affinityMask: U64
 }
 
 struct MockVm {
@@ -314,6 +318,10 @@ def MockHypervisorBackend: HypervisorBackend {
 			awaitingMmioRead: false
 			awaitingIoIn: false
 			stepsExecuted: 0u64
+			state: .Created
+			pendingKick: false
+			pendingIpis: []
+			affinityMask: 0xFFFF_FFFF_FFFF_FFFFu64
 		})
 		.Ok(.())
 	}
@@ -358,6 +366,13 @@ def MockHypervisorBackend: HypervisorBackend {
 		if cpu.awaitingMmioRead || cpu.awaitingIoIn {
 			return .Err(NewVmmError(.InvalidState, "vmm.backend: pending MMIO/IO read must be completed before RunVcpu"))
 		}
+		if cpu.pendingKick {
+			cpu.pendingKick = false
+			cpu.state = .Running
+			self.vms[vmIdx].vcpus[cpuIdx] = cpu
+			return .Ok(.Interrupted)
+		}
+		cpu.state = .Running
 
 		let insnBuf: Array[U8, 16] = Array.Zero()
 		let insnSlice = insnBuf.AsSlice()
@@ -463,10 +478,12 @@ def MockHypervisorBackend: HypervisorBackend {
 				return .Ok(.Interrupted)
 			}
 			if op == MOCK_OP_HLT {
+				cpu.state = .Halted
 				self.vms[vmIdx].vcpus[cpuIdx] = cpu
 				return .Ok(.Hlt)
 			}
 			if op == MOCK_OP_SHUTDOWN {
+				cpu.state = .Stopped
 				self.vms[vmIdx].vcpus[cpuIdx] = cpu
 				return .Ok(.Shutdown)
 			}

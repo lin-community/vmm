@@ -1,0 +1,597 @@
+//! Non-GC `mmap`-friendly guest memory isolation contract (`0 unsafe`).
+//!
+//! Defines page-alignment, guard-page, non-overlapping GPA/HVA isolation invariants and
+//! the `GuestMemAllocator` DIP trait so host hypervisors (`kvm`, `hvf`, `oci-runtime`) can
+//! back guest RAM with external non-GC `mmap`/`memfd` arenas without GC heap movement.
+
+import vmm.backend
+
+/// Minimum supported host/guest isolation page size (4 KiB).
+pub const MIN_ISOLATION_PAGE_SIZE: U64 = 4096u64
+
+/// Maximum guard pages allowed on either side of a single isolated guest region.
+pub const MAX_GUARD_PAGES: U32 = 256u32
+
+/// Returns `true` iff `v` is a non-zero power of two.
+@Inline
+@NoGC
+pub fun IsPowerOfTwoU64(v: U64) -> Bool {
+	v != 0u64 && (v & v - 1u64) == 0u64
+}
+
+/// Returns `true` iff `align` is a power of two and `v` is aligned to `align`.
+@Inline
+@NoGC
+pub fun IsAlignedU64(v: U64, align: U64) -> Bool {
+	IsPowerOfTwoU64(align) && (v & align - 1u64) == 0u64
+}
+
+/// Backing storage class of a host memory region mapped into a guest VM.
+pub enum MemBackingKind {
+	AnonymousMmap
+	SharedMemfd
+	FileBacked
+	HeapManaged
+}
+
+def MemBackingKind: Eq, ToString {
+	pub fun Eq(self, other: MemBackingKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.AnonymousMmap => 0u8
+			.SharedMemfd => 1u8
+			.FileBacked => 2u8
+			.HeapManaged => 3u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.AnonymousMmap => "anonymous_mmap"
+			.SharedMemfd => "shared_memfd"
+			.FileBacked => "file_backed"
+			.HeapManaged => "heap_managed"
+		}
+	}
+}
+
+/// Strictness policy enforced by `IsolatedMemRegistry`.
+pub enum MemIsolationPolicy {
+	StrictPageAligned
+	Standard
+}
+
+def MemIsolationPolicy: Eq, ToString {
+	pub fun Eq(self, other: MemIsolationPolicy) -> Bool {
+		match self {
+			.StrictPageAligned => match other {
+				.StrictPageAligned => true
+				_ => false
+			}
+			.Standard => match other {
+				.Standard => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.StrictPageAligned => "strict_page_aligned"
+			.Standard => "standard"
+		}
+	}
+}
+
+/// Platform-agnostic descriptor for a host virtual address range (typically non-GC `mmap`).
+pub struct HostMemDescriptor {
+	pub hostAddr: U64
+	pub size: U64
+	pub pageSize: U64
+	pub guardPagesBefore: U32
+	pub guardPagesAfter: U32
+	pub backingKind: MemBackingKind
+	pub nonGc: Bool
+	pub fd: I64
+	pub fdOffset: U64
+}
+
+def HostMemDescriptor {
+	/// Builds a non-GC anonymous `mmap` descriptor with symmetric guard pages.
+	pub fun AnonymousMmap(hostAddr: U64, size: U64, pageSize: U64, guardPages: U32) -> HostMemDescriptor {
+		HostMemDescriptor{
+			hostAddr: hostAddr
+			size: size
+			pageSize: pageSize
+			guardPagesBefore: guardPages
+			guardPagesAfter: guardPages
+			backingKind: .AnonymousMmap
+			nonGc: true
+			fd: -1
+			fdOffset: 0u64
+		}
+	}
+
+	/// Builds a non-GC shared `memfd` descriptor for cross-process / vhost-user isolation.
+	pub fun SharedMemfd(
+		hostAddr: U64,
+		size: U64,
+		pageSize: U64,
+		fd: I64,
+		fdOffset: U64,
+		guardPages: U32,
+	) -> HostMemDescriptor {
+		HostMemDescriptor{
+			hostAddr: hostAddr
+			size: size
+			pageSize: pageSize
+			guardPagesBefore: guardPages
+			guardPagesAfter: guardPages
+			backingKind: .SharedMemfd
+			nonGc: true
+			fd: fd
+			fdOffset: fdOffset
+		}
+	}
+
+	/// Builds a portable heap-managed descriptor (for offline `MockHypervisorBackend`).
+	pub fun HeapManaged(size: U64) -> HostMemDescriptor {
+		HostMemDescriptor{
+			hostAddr: 0u64
+			size: size
+			pageSize: GUEST_PAGE_SIZE
+			guardPagesBefore: 0u32
+			guardPagesAfter: 0u32
+			backingKind: .HeapManaged
+			nonGc: false
+			fd: -1
+			fdOffset: 0u64
+		}
+	}
+
+	/// Returns `true` when `pageSize`, `size`, and `hostAddr` (if non-zero) are all page-aligned.
+	@Inline
+	@NoGC
+	pub fun IsPageAligned(self) -> Bool {
+		if self.pageSize < MIN_ISOLATION_PAGE_SIZE || !IsPowerOfTwoU64(self.pageSize) {
+			return false
+		}
+		if self.size == 0u64 || !IsAlignedU64(self.size, self.pageSize) {
+			return false
+		}
+		if self.hostAddr != 0u64 && !IsAlignedU64(self.hostAddr, self.pageSize) {
+			return false
+		}
+		true
+	}
+
+	/// Computes inclusive start HVA including leading guard pages (saturated at 0).
+	@Inline
+	@NoGC
+	pub fun HostSpanStart(self) -> U64 {
+		let guardBytes = self.guardPagesBefore as U64 * self.pageSize
+		if self.hostAddr < guardBytes {
+			return 0u64
+		}
+		self.hostAddr - guardBytes
+	}
+
+	/// Computes exclusive end HVA including trailing guard pages (saturated at U64 max).
+	@Inline
+	@NoGC
+	pub fun HostSpanEnd(self) -> U64 {
+		let guardBytes = self.guardPagesAfter as U64 * self.pageSize
+		let u64Max: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+		if u64Max - self.hostAddr < self.size {
+			return u64Max
+		}
+		let payloadEnd = self.hostAddr + self.size
+		if u64Max - payloadEnd < guardBytes {
+			return u64Max
+		}
+		payloadEnd + guardBytes
+	}
+
+	/// Validates alignment, size bounds, guard-page overflow, and policy invariants.
+	pub fun Validate(self, policy: MemIsolationPolicy) -> Unit ! backend.VmmError {
+		if self.size == 0u64 || self.size > MAX_REGION_SIZE {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: host region size out of range"))
+		}
+		if self.pageSize < MIN_ISOLATION_PAGE_SIZE || !IsPowerOfTwoU64(self.pageSize) {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: invalid isolation pageSize"))
+		}
+		if !IsAlignedU64(self.size, self.pageSize) {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: host region size must be page-aligned"))
+		}
+		if self.guardPagesBefore > MAX_GUARD_PAGES || self.guardPagesAfter > MAX_GUARD_PAGES {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: guard page count exceeds limit"))
+		}
+		if self.nonGc {
+			if self.hostAddr == 0u64 || !IsAlignedU64(self.hostAddr, self.pageSize) {
+				return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: non-GC mmap hostAddr must be non-zero and page-aligned"))
+			}
+			let beforeBytes = self.guardPagesBefore as U64 * self.pageSize
+			if self.hostAddr < beforeBytes {
+				return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: leading guard pages underflow hostAddr"))
+			}
+			let afterBytes = self.guardPagesAfter as U64 * self.pageSize
+			let u64Max: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+			if u64Max - self.hostAddr < self.size || u64Max - (self.hostAddr + self.size) < afterBytes {
+				return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: host region + guard pages overflow U64"))
+			}
+		}
+		if self.backingKind == .SharedMemfd || self.backingKind == .FileBacked {
+			if self.fd < 0 || !IsAlignedU64(self.fdOffset, self.pageSize) {
+				return .Err(backend.NewVmmError(
+					.InvalidInput,
+					"vmm.mem: fd-backed region requires fd >= 0 and page-aligned fdOffset",
+				))
+			}
+		}
+		if policy == .StrictPageAligned {
+			if !self.nonGc || self.backingKind == .HeapManaged {
+				return .Err(backend.NewVmmError(.InvalidState, "vmm.mem: StrictPageAligned requires non-GC mmap backing"))
+			}
+			if self.guardPagesBefore == 0u32 || self.guardPagesAfter == 0u32 {
+				return .Err(backend.NewVmmError(
+					.InvalidState,
+					"vmm.mem: StrictPageAligned requires >= 1 guard page before and after",
+				))
+			}
+		}
+		.Ok(.())
+	}
+}
+
+/// Verified pairing of a guest physical memory mapping and its host backing descriptor.
+pub struct IsolatedMemSlot {
+	pub mapping: backend.GuestMemMapping
+	pub host: HostMemDescriptor
+	pub active: Bool
+}
+
+def IsolatedMemSlot {
+	pub fun New(mapping: backend.GuestMemMapping, host: HostMemDescriptor) -> IsolatedMemSlot {
+		IsolatedMemSlot{ mapping: mapping; host: host; active: true }
+	}
+
+	/// Validates consistency between guest mapping and host descriptor under `policy`.
+	pub fun Validate(self, policy: MemIsolationPolicy) -> Unit ! backend.VmmError {
+		try self.host.Validate(policy)
+		if self.mapping.size != self.host.size {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: mapping.size must equal host.size"))
+		}
+		if !IsAlignedU64(self.mapping.guestPhysAddr, self.host.pageSize) {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: guestPhysAddr must be aligned to host.pageSize"))
+		}
+		let u64Max: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+		if u64Max - self.mapping.guestPhysAddr < self.mapping.size - 1u64 {
+			return .Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: guest GPA range overflows U64"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns `true` if the guest physical address ranges of `self` and `other` overlap.
+	@Inline
+	@NoGC
+	pub fun OverlapsGpa(self, other: IsolatedMemSlot) -> Bool {
+		let aStart = self.mapping.guestPhysAddr
+		let aEnd = aStart + self.mapping.size
+		let bStart = other.mapping.guestPhysAddr
+		let bEnd = bStart + other.mapping.size
+		aStart < bEnd && bStart < aEnd
+	}
+
+	/// Returns `true` if non-GC host address spans (including guard pages) overlap.
+	@Inline
+	@NoGC
+	pub fun OverlapsHostSpan(self, other: IsolatedMemSlot) -> Bool {
+		if !self.host.nonGc || !other.host.nonGc {
+			return false
+		}
+		let aStart = self.host.HostSpanStart()
+		let aEnd = self.host.HostSpanEnd()
+		let bStart = other.host.HostSpanStart()
+		let bEnd = other.host.HostSpanEnd()
+		aStart < bEnd && bStart < aEnd
+	}
+}
+
+/// Platform-agnostic DIP trait for non-GC host memory allocation (`mmap` / `vm_allocate` / `memfd`).
+pub trait GuestMemAllocator {
+	pub fun AllocRegion(
+		var self,
+		size: U64,
+		pageSize: U64,
+		backingKind: MemBackingKind,
+		guardPages: U32,
+	) -> HostMemDescriptor ! backend.VmmError
+
+	pub fun FreeRegion(var self, desc: HostMemDescriptor) -> Unit ! backend.VmmError
+
+	pub fun ProtectRegion(
+		var self,
+		desc: HostMemDescriptor,
+		flags: backend.MemoryRegionFlags,
+	) -> Unit ! backend.VmmError
+}
+
+/// Registry enforcing non-overlapping GPA/HVA isolation and deterministic lifecycle cleanup.
+pub struct IsolatedMemRegistry {
+	policy: MemIsolationPolicy
+	slots: List[IsolatedMemSlot]
+}
+
+def IsolatedMemRegistry {
+	pub fun New(policy: MemIsolationPolicy) -> IsolatedMemRegistry {
+		IsolatedMemRegistry{ policy: policy; slots: [] }
+	}
+
+	pub fun Policy(self) -> MemIsolationPolicy {
+		self.policy
+	}
+
+	pub fun SlotCount(self) -> I64 {
+		self.slots.Len()
+	}
+
+	pub fun GetSlot(self, slotId: U32) -> ?IsolatedMemSlot {
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			if self.slots[i].mapping.slotId == slotId {
+				return .Some(self.slots[i])
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Validates and registers `slot`, rejecting duplicate IDs and any GPA or HVA/guard overlap.
+	pub fun Register(var self, slot: IsolatedMemSlot) -> Unit ! backend.VmmError {
+		try slot.Validate(self.policy)
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			let existing = self.slots[i]
+			if existing.mapping.slotId == slot.mapping.slotId {
+				return .Err(backend.NewVmmError(.AlreadyExists, "vmm.mem: isolated slotId already registered"))
+			}
+			if existing.OverlapsGpa(slot) {
+				return .Err(backend.NewVmmError(.AlreadyExists, "vmm.mem: overlapping isolated GPA slot"))
+			}
+			if existing.OverlapsHostSpan(slot) {
+				return .Err(backend.NewVmmError(.AlreadyExists, "vmm.mem: overlapping host virtual address / guard span"))
+			}
+			i += 1
+		}
+		self.slots.Push(slot)
+		.Ok(.())
+	}
+
+	/// Removes `slotId` from the registry and returns the removed slot descriptor.
+	pub fun Unregister(var self, slotId: U32) -> IsolatedMemSlot ! backend.VmmError {
+		var found = -1
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			if self.slots[i].mapping.slotId == slotId {
+				found = i
+				break
+			}
+			i += 1
+		}
+		if found < 0 {
+			return .Err(backend.NewVmmError(.NotFound, "vmm.mem: isolated slotId not found"))
+		}
+		let removed = self.slots[found]
+		let kept = List[IsolatedMemSlot].WithCapacity(self.slots.Len() - 1)
+		i = 0
+		for i < self.slots.Len() {
+			if i != found {
+				kept.Push(self.slots[i])
+			}
+			i += 1
+		}
+		self.slots = kept
+		.Ok(removed)
+	}
+
+	/// Translates guest physical `[gpa .. gpa + len)` to non-GC host virtual address,
+	/// enforcing bounds and read/write isolation flags.
+	pub fun TranslateGpaToHva(self, gpa: U64, len: U64, writeAccess: Bool) -> U64 ! backend.VmmError {
+		if len == 0u64 {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: translation length must be > 0"))
+		}
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			let s = self.slots[i]
+			let base = s.mapping.guestPhysAddr
+			if gpa >= base && backend.RangeWithinU64(s.mapping.size, gpa - base, len) {
+				if !s.host.nonGc || s.host.hostAddr == 0u64 {
+					return .Err(backend.NewVmmError(.InvalidState, "vmm.mem: slot has no non-GC host virtual address"))
+				}
+				if writeAccess && !s.mapping.flags.write {
+					return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: write access denied on read-only isolated slot"))
+				}
+				if !writeAccess && !s.mapping.flags.read {
+					return .Err(backend.NewVmmError(.ReadOnlyViolation, "vmm.mem: read access denied on isolated slot"))
+				}
+				return .Ok(s.host.hostAddr + (gpa - base))
+			}
+			i += 1
+		}
+		.Err(backend.NewVmmError(.OutOfBounds, "vmm.mem: GPA range not mapped in isolated registry"))
+	}
+
+	/// Allocates a host region via `alloc`, applies protection flags, and registers it atomically
+	/// (freeing the host region on registration failure).
+	pub fun AllocateAndRegister[A](
+		var self,
+		var alloc: A,
+		slotId: U32,
+		guestPhysAddr: U64,
+		size: U64,
+		pageSize: U64,
+		backingKind: MemBackingKind,
+		guardPages: U32,
+		flags: backend.MemoryRegionFlags,
+	) -> IsolatedMemSlot ! backend.VmmError where A: GuestMemAllocator {
+		let host = try alloc.AllocRegion(size, pageSize, backingKind, guardPages)
+		match alloc.ProtectRegion(host, flags) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = alloc.FreeRegion(host)
+				return .Err(e)
+			}
+		}
+		let mapping = backend.GuestMemMapping{
+			slotId: slotId
+			guestPhysAddr: guestPhysAddr
+			size: size
+			flags: flags
+		}
+		let slot = IsolatedMemSlot.New(mapping, host)
+		match self.Register(slot) {
+			.Ok(_) => .Ok(slot)
+			.Err(e) => {
+				_ = alloc.FreeRegion(host)
+				.Err(e)
+			}
+		}
+	}
+
+	/// Deterministically frees and clears all registered slots through `alloc`.
+	pub fun ReleaseAll[A](var self, var alloc: A) -> I64 ! backend.VmmError where A: GuestMemAllocator {
+		var freed: I64 = 0
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			try alloc.FreeRegion(self.slots[i].host)
+			freed += 1
+			i += 1
+		}
+		self.slots = []
+		.Ok(freed)
+	}
+}
+
+struct MockMmapEntry {
+	desc: HostMemDescriptor
+	flags: backend.MemoryRegionFlags
+}
+
+/// Deterministic offline `GuestMemAllocator` simulating page-aligned `mmap` arenas with guard pages.
+pub struct MockMmapAllocator {
+	nextBase: U64
+	nextFd: I64
+	entries: List[MockMmapEntry]
+}
+
+def MockMmapAllocator {
+	pub fun New(initialBase: U64) -> MockMmapAllocator {
+		let base = if initialBase >= 0x1_0000_0000u64 {
+			initialBase
+		} else {
+			0x1_0000_0000u64
+		}
+		MockMmapAllocator{ nextBase: base; nextFd: 100; entries: [] }
+	}
+
+	pub fun ActiveCount(self) -> I64 {
+		self.entries.Len()
+	}
+
+	pub fun TotalAllocatedBytes(self) -> U64 {
+		var total: U64 = 0u64
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			total += self.entries[i].desc.size
+			i += 1
+		}
+		total
+	}
+}
+
+def MockMmapAllocator: GuestMemAllocator {
+	pub fun AllocRegion(
+		var self,
+		size: U64,
+		pageSize: U64,
+		backingKind: MemBackingKind,
+		guardPages: U32,
+	) -> HostMemDescriptor ! backend.VmmError {
+		if size == 0u64 || size > MAX_REGION_SIZE || pageSize < MIN_ISOLATION_PAGE_SIZE ||
+				!IsPowerOfTwoU64(pageSize) || !IsAlignedU64(size, pageSize) {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: invalid mock mmap allocation parameters"))
+		}
+		if guardPages > MAX_GUARD_PAGES {
+			return .Err(backend.NewVmmError(.InvalidInput, "vmm.mem: guardPages exceeds limit"))
+		}
+		let mask = pageSize - 1u64
+		let alignedBase = self.nextBase + mask & ~mask
+		let guardBytes = guardPages as U64 * pageSize
+		let hostAddr = alignedBase + guardBytes
+		self.nextBase = hostAddr + size + guardBytes
+		var fd: I64 = -1
+		if backingKind == .SharedMemfd || backingKind == .FileBacked {
+			fd = self.nextFd
+			self.nextFd += 1
+		}
+		let desc = HostMemDescriptor{
+			hostAddr: hostAddr
+			size: size
+			pageSize: pageSize
+			guardPagesBefore: guardPages
+			guardPagesAfter: guardPages
+			backingKind: backingKind
+			nonGc: backingKind != .HeapManaged
+			fd: fd
+			fdOffset: 0u64
+		}
+		self.entries.Push(MockMmapEntry{ desc: desc; flags: backend.MemoryRegionFlags.ReadWriteExec() })
+		.Ok(desc)
+	}
+
+	pub fun FreeRegion(var self, desc: HostMemDescriptor) -> Unit ! backend.VmmError {
+		var found = -1
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].desc.hostAddr == desc.hostAddr && self.entries[i].desc.size == desc.size {
+				found = i
+				break
+			}
+			i += 1
+		}
+		if found < 0 {
+			return .Err(backend.NewVmmError(.NotFound, "vmm.mem: mock mmap region not allocated or already freed"))
+		}
+		let kept = List[MockMmapEntry].WithCapacity(self.entries.Len() - 1)
+		i = 0
+		for i < self.entries.Len() {
+			if i != found {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		self.entries = kept
+		.Ok(.())
+	}
+
+	pub fun ProtectRegion(
+		var self,
+		desc: HostMemDescriptor,
+		flags: backend.MemoryRegionFlags,
+	) -> Unit ! backend.VmmError {
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].desc.hostAddr == desc.hostAddr && self.entries[i].desc.size == desc.size {
+				var ent = self.entries[i]
+				ent.flags = flags
+				self.entries[i] = ent
+				return .Ok(.())
+			}
+			i += 1
+		}
+		.Err(backend.NewVmmError(.NotFound, "vmm.mem: mock mmap region not found for ProtectRegion"))
+	}
+}

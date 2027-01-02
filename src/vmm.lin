@@ -32,6 +32,11 @@ pub alias VcpuRegs = vmm_backend.VcpuRegs
 pub alias VcpuExit = vmm_backend.VcpuExit
 pub alias BackendCapabilities = vmm_backend.BackendCapabilities
 pub alias MockHypervisorBackend = vmm_backend.MockHypervisorBackend
+pub alias VcpuState = vmm_backend.VcpuState
+pub alias VcpuTopology = vmm_backend.VcpuTopology
+pub alias IpiMessage = vmm_backend.IpiMessage
+pub alias SmpCapabilities = vmm_backend.SmpCapabilities
+pub const MAX_PENDING_IPIS: I64 = vmm_backend.MAX_PENDING_IPIS
 
 pub const MOCK_INSN_SIZE: I64 = vmm_backend.MOCK_INSN_SIZE
 pub const MOCK_OP_NOP: U8 = vmm_backend.MOCK_OP_NOP
@@ -59,8 +64,24 @@ pub fun EncodeMockInsn(out: List[U8], op: U8, size: U8, regA: U8, regB: U8, aux3
 
 // --- Layer 1: mem ---
 pub const GUEST_PAGE_SIZE: U64 = vmm_mem.GUEST_PAGE_SIZE
+pub const MIN_ISOLATION_PAGE_SIZE: U64 = vmm_mem.MIN_ISOLATION_PAGE_SIZE
+pub const MAX_GUARD_PAGES: U32 = vmm_mem.MAX_GUARD_PAGES
 pub alias MemRegion = vmm_mem.MemRegion
 pub alias GuestMemory = vmm_mem.GuestMemory
+pub alias MemBackingKind = vmm_mem.MemBackingKind
+pub alias MemIsolationPolicy = vmm_mem.MemIsolationPolicy
+pub alias HostMemDescriptor = vmm_mem.HostMemDescriptor
+pub alias IsolatedMemSlot = vmm_mem.IsolatedMemSlot
+pub alias IsolatedMemRegistry = vmm_mem.IsolatedMemRegistry
+pub alias MockMmapAllocator = vmm_mem.MockMmapAllocator
+
+pub fun IsPowerOfTwoU64(v: U64) -> Bool {
+	vmm_mem.IsPowerOfTwoU64(v)
+}
+
+pub fun IsAlignedU64(v: U64, align: U64) -> Bool {
+	vmm_mem.IsAlignedU64(v, align)
+}
 
 // --- Layer 1: qmp ---
 pub alias QmpGreeting = vmm_qmp.QmpGreeting
@@ -186,6 +207,7 @@ pub alias VirtioRng = vmm_virtio.VirtioRng
 pub const DEFAULT_RAM_BASE: U64 = vmm_machine.DEFAULT_RAM_BASE
 pub alias RunStopReason = vmm_machine.RunStopReason
 pub alias VmRunReport = vmm_machine.VmRunReport
+pub alias SmpRunReport = vmm_machine.SmpRunReport
 pub alias VmAccelMode = vmm_machine.VmAccelMode
 pub alias VmProfile = vmm_machine.VmProfile
 

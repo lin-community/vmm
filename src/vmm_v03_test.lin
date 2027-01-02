@@ -1,0 +1,281 @@
+@file:When(BuildTarget.IS_TEST)
+
+import fs_bare
+import net_bare
+import std.json
+import std.testing
+import vmm.backend as vmm_backend
+import vmm.machine as vmm_machine
+import vmm.mem as vmm_mem
+
+fun MustOkV03[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestNonGcMmapGuestMemoryIsolationContract(t: ^testing.Test) {
+	// Alignment helpers (4 KiB, Apple Silicon 16 KiB, 2 MiB hugepages).
+	t.Equal(IsPowerOfTwoU64(4096u64), true)
+	t.Equal(IsPowerOfTwoU64(16384u64), true)
+	t.Equal(IsPowerOfTwoU64(2097152u64), true)
+	t.Equal(IsPowerOfTwoU64(0u64), false)
+	t.Equal(IsPowerOfTwoU64(6144u64), false)
+	t.Equal(IsAlignedU64(0x1_0000_4000u64, 16384u64), true)
+	t.Equal(IsAlignedU64(0x1_0000_1000u64, 16384u64), false)
+
+	// StrictPageAligned rejects heap-managed or zero-guard descriptors.
+	let heapDesc = HostMemDescriptor.HeapManaged(65536u64)
+	match heapDesc.Validate(.StrictPageAligned) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidState)
+		.Ok(_) => panic "StrictPageAligned must reject HeapManaged"
+	}
+	MustOkV03(heapDesc.Validate(.Standard))
+
+	let noGuard = HostMemDescriptor.AnonymousMmap(0x2_0000_0000u64, 65536u64, 16384u64, 0u32)
+	match noGuard.Validate(.StrictPageAligned) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidState)
+		.Ok(_) => panic "StrictPageAligned must require guard pages"
+	}
+
+	// MockMmapAllocator + IsolatedMemRegistry lifecycle (16 KiB pages + 2 guard pages).
+	var alloc = MockMmapAllocator.New(0x2_0000_0000u64)
+	var reg = IsolatedMemRegistry.New(.StrictPageAligned)
+	t.Equal(reg.Policy(), MemIsolationPolicy.StrictPageAligned)
+
+	let ramSlot = MustOkV03(reg.AllocateAndRegister(
+		var alloc,
+		0u32,
+		DEFAULT_RAM_BASE,
+		65536u64,
+		16384u64,
+		.AnonymousMmap,
+		2u32,
+		MemoryRegionFlags.ReadWriteExec(),
+	))
+	t.Equal(ramSlot.host.nonGc, true)
+	t.Equal(ramSlot.host.IsPageAligned(), true)
+	t.Equal(reg.SlotCount(), 1)
+	t.Equal(alloc.ActiveCount(), 1)
+	t.Equal(alloc.TotalAllocatedBytes(), 65536u64)
+
+	// Read-only shared memfd slot (e.g., firmware ROM).
+	let romSlot = MustOkV03(reg.AllocateAndRegister(
+		var alloc,
+		1u32,
+		0x2000_0000u64,
+		32768u64,
+		16384u64,
+		.SharedMemfd,
+		1u32,
+		MemoryRegionFlags.ReadOnly(),
+	))
+	t.Equal(romSlot.host.backingKind, MemBackingKind.SharedMemfd)
+	t.Equal(romSlot.host.fd >= 100, true)
+	t.Equal(reg.SlotCount(), 2)
+	t.Equal(alloc.ActiveCount(), 2)
+
+	// GPA -> HVA translation enforces bounds & read-only isolation.
+	let hva = MustOkV03(reg.TranslateGpaToHva(DEFAULT_RAM_BASE + 4096u64, 4096u64, true))
+	t.Equal(hva, ramSlot.host.hostAddr + 4096u64)
+
+	let romHva = MustOkV03(reg.TranslateGpaToHva(0x2000_0000u64, 1024u64, false))
+	t.Equal(romHva, romSlot.host.hostAddr)
+	match reg.TranslateGpaToHva(0x2000_0000u64, 16u64, true) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.ReadOnlyViolation)
+		.Ok(_) => panic "write to read-only isolated ROM must fail"
+	}
+	match reg.TranslateGpaToHva(DEFAULT_RAM_BASE + 65536u64, 8u64, false) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "OOB GPA translation must fail"
+	}
+
+	// Atomic rollback: overlapping GPA frees newly allocated host memory cleanly.
+	match reg.AllocateAndRegister(
+		var alloc,
+		2u32,
+		DEFAULT_RAM_BASE + 16384u64,
+		16384u64,
+		16384u64,
+		.AnonymousMmap,
+		1u32,
+		MemoryRegionFlags.ReadWriteExec(),
+	) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.AlreadyExists)
+		.Ok(_) => panic "overlapping GPA must be rejected"
+	}
+	t.Equal(alloc.ActiveCount(), 2)
+
+	// Overlapping HVA guard zone detection.
+	let collidingHost = HostMemDescriptor.AnonymousMmap(ramSlot.host.hostAddr + 65536u64, 16384u64, 16384u64, 1u32)
+	let collidingSlot = IsolatedMemSlot.New(
+		GuestMemMapping{
+			slotId: 3u32
+			guestPhysAddr: 0x3000_0000u64
+			size: 16384u64
+			flags: MemoryRegionFlags.ReadWriteExec()
+		},
+		collidingHost,
+	)
+	match reg.Register(collidingSlot) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.AlreadyExists)
+		.Ok(_) => panic "overlapping host guard span must be rejected"
+	}
+
+	// Deterministic ReleaseAll + double-free detection.
+	let freed = MustOkV03(reg.ReleaseAll(var alloc))
+	t.Equal(freed, 2)
+	t.Equal(reg.SlotCount(), 0)
+	t.Equal(alloc.ActiveCount(), 0)
+	match alloc.FreeRegion(ramSlot.host) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.NotFound)
+		.Ok(_) => panic "double-free must return NotFound"
+	}
+}
+
+@Test
+fun TestSmpTraitInterfaceIpiKickAndRoundRobinMicroVm(t: ^testing.Test) {
+	// Topology validation.
+	let topo = VcpuTopology.Symmetric(4u32)
+	t.Equal(topo.TotalVcpus(), 4u32)
+	MustOkV03(topo.Validate(16i32))
+	match topo.Validate(2i32) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.OutOfBounds)
+		.Ok(_) => panic "topology exceeding maxVcpus must fail"
+	}
+	let zeroTopo = VcpuTopology{ sockets: 0u32; coresPerSocket: 2u32; threadsPerCore: 1u32 }
+	match zeroTopo.Validate(16i32) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "zero sockets topology must fail"
+	}
+
+	// Build a 2-vCPU MicroVm with MockHypervisorBackend.
+	let backing = List[U8].WithCapacity(4 * fs_bare.FS_BLOCK_SIZE)
+	var bIdx: I64 = 0
+	for bIdx < 4 * fs_bare.FS_BLOCK_SIZE {
+		backing.Push(0u8)
+		bIdx += 1
+	}
+	let blk = MustOkV03(fs_bare.MemoryBlockDevice.New(backing.AsSlice(), fs_bare.FS_BLOCK_SIZE))
+	let nic = net_bare.LoopbackNetDevice.New([0x02u8, 0u8, 0u8, 0u8, 0u8, 1u8], net_bare.DEFAULT_MTU)
+	let cfg = VmConfig{
+		arch: .Aarch64
+		vcpuCount: 2i32
+		memoryBytes: 65536u64
+		enableIrqChip: true
+	}
+	var hyp = MockHypervisorBackend.New()
+	var vm = MustOkV03(vmm_machine.MicroVm[MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp,
+		cfg,
+		DEFAULT_RAM_BASE,
+		blk,
+		nic,
+		77u64,
+	))
+
+	let caps = vm.backend.SmpCapabilities()
+	t.Equal(caps.supportsIpi, true)
+	t.Equal(caps.supportsVcpuKick, true)
+	t.Equal(caps.supportsAffinity, true)
+	t.Equal(MustOkV03(vm.backend.VcpuCount(vm.vmId)), 2u32)
+	t.Equal(MustOkV03(vm.backend.GetVcpuState(vm.vmId, 0u32)), VcpuState.Created)
+	t.Equal(MustOkV03(vm.backend.GetVcpuState(vm.vmId, 1u32)), VcpuState.Created)
+
+	// Affinity pinning + reject zero mask.
+	MustOkV03(vm.backend.SetVcpuAffinity(vm.vmId, 0u32, 0x1u64))
+	MustOkV03(vm.backend.SetVcpuAffinity(vm.vmId, 1u32, 0x2u64))
+	t.Equal(MustOkV03(vm.backend.GetVcpuAffinity(vm.vmId, 1u32)), 0x2u64)
+	match vm.backend.SetVcpuAffinity(vm.vmId, 0u32, 0u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "zero affinity mask must be rejected"
+	}
+
+	// Load two independent synthetic guest routines: vCPU 0 at +0x1000, vCPU 1 at +0x2000.
+	let prog0 = List[U8].New()
+	EncodeMockInsn(prog0, MOCK_OP_IO_OUT, 4u8, 0u8, 0u8, 0x3F8u32, 0x41u64)
+	EncodeMockInsn(prog0, MOCK_OP_HLT, 0u8, 0u8, 0u8, 0u32, 0u64)
+	MustOkV03(vm.memory.WriteBytes(DEFAULT_RAM_BASE + 0x1000u64, prog0.AsSlice()))
+
+	let prog1 = List[U8].New()
+	EncodeMockInsn(prog1, MOCK_OP_IO_OUT, 4u8, 0u8, 0u8, 0x3F8u32, 0x42u64)
+	EncodeMockInsn(prog1, MOCK_OP_SHUTDOWN, 0u8, 0u8, 0u8, 0u32, 0u64)
+	MustOkV03(vm.memory.WriteBytes(DEFAULT_RAM_BASE + 0x2000u64, prog1.AsSlice()))
+
+	var regs0 = MustOkV03(vm.backend.GetRegs(vm.vmId, 0u32))
+	regs0.pc = DEFAULT_RAM_BASE + 0x1000u64
+	MustOkV03(vm.backend.SetRegs(vm.vmId, 0u32, regs0))
+
+	var regs1 = MustOkV03(vm.backend.GetRegs(vm.vmId, 1u32))
+	regs1.pc = DEFAULT_RAM_BASE + 0x2000u64
+	MustOkV03(vm.backend.SetRegs(vm.vmId, 1u32, regs1))
+
+	// Send unicast & broadcast IPIs and kick vCPU 0 before running round-robin SMP.
+	t.Equal(MustOkV03(vm.backend.SendIpi(vm.vmId, IpiMessage.Unicast(0u32, 1u32, 0xF0u32))), 1u32)
+	t.Equal(MustOkV03(vm.backend.SendIpi(vm.vmId, IpiMessage.Broadcast(1u32, 0xF1u32))), 1u32)
+	MustOkV03(vm.backend.KickVcpu(vm.vmId, 0u32))
+
+	let cpus: List[U32] = [0u32, 1u32]
+	let smpRep = MustOkV03(vmm_machine.RunSmpRoundRobin(var vm, cpus, 1u64, 8u64))
+	t.Equal(smpRep.allStopped, true)
+	t.Equal(smpRep.totalIpisDrained, 2u64)
+	t.Equal(smpRep.vcpuReports.Len(), 2)
+	t.Equal(smpRep.vcpuReports[0].interrupts, 1u64)
+	t.Equal(smpRep.vcpuReports[0].stopReason, RunStopReason.Halted)
+	t.Equal(smpRep.vcpuReports[1].stopReason, RunStopReason.Shutdown)
+	t.Equal(MustOkV03(vm.backend.GetVcpuState(vm.vmId, 0u32)), VcpuState.Halted)
+	t.Equal(MustOkV03(vm.backend.GetVcpuState(vm.vmId, 1u32)), VcpuState.Stopped)
+
+	// Stopped vCPU cannot be kicked.
+	match vm.backend.KickVcpu(vm.vmId, 1u32) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidState)
+		.Ok(_) => panic "kicking stopped vcpu must fail"
+	}
+
+	// Duplicate vcpuId rejected in RunSmpRoundRobin.
+	let dupCpus: List[U32] = [0u32, 0u32]
+	match vmm_machine.RunSmpRoundRobin(var vm, dupCpus, 1u64, 2u64) {
+		.Err(e) => t.Equal(e.kind, VmmErrorKind.InvalidInput)
+		.Ok(_) => panic "duplicate vcpuId must fail"
+	}
+	MustOkV03(vm.Destroy())
+}
+
+@Test
+fun TestStdJsonEncoderEscapingAndProfileSchema(t: ^testing.Test) {
+	// Escaped special chars in QMP screendump path via std.json.Encoder.
+	let path = #"dir\"sub\frame_01.ppm"#
+	let wire = MustOkV03(EncodeQmpCommand(.Screendump(path)))
+	let parsed = MustOkV03(json.Parse(wire))
+	t.Equal(parsed.GetStr("execute") ?? "", "screendump")
+	match parsed.Get("arguments") {
+		.Some(args) => t.Equal(args.GetStr("filename") ?? "", path)
+		.None => panic "missing arguments object"
+	}
+
+	// Verify RenderProfilesJson schema fields via std.json.Parse.
+	let profilesVal = MustOkV03(json.Parse(RenderProfilesJson()))
+	match profilesVal.AsArr() {
+		.Some(arr) => {
+			t.Equal(arr.Len(), 4)
+			t.Equal(arr[0].GetStr("name") ?? "", "macos26-x64")
+			t.Equal(arr[0].GetBool("requires_apple_hardware_note") ?? false, true)
+			t.Equal(arr[2].GetInt("cpus") ?? 0, 4)
+			t.Equal(arr[3].GetStr("accel") ?? "", "tcg-icount")
+		}
+		.None => panic "expected JSON array"
+	}
+
+	// Verify IcountLedger EncodeJson/DecodeJson round-trip preserves exact fields.
+	var ledger = IcountLedger.New()
+	MustOkV03(ledger.Record(1u64, 128u64, "0123456789abcdef"))
+	MustOkV03(ledger.Record(2u64, 256u64, "fedcba9876543210"))
+	let roundTrip = MustOkV03(IcountLedger.DecodeJson(ledger.EncodeJson()))
+	t.Equal(ledger.Compare(roundTrip), IcountOutcome.Matched)
+
+	// Touch subpackage imports cleanly to verify zero cycles.
+	_ = vmm_backend.VcpuTopology.Symmetric(1u32)
+	_ = vmm_mem.IsolatedMemRegistry.New(.Standard)
+}

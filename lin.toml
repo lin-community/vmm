@@ -1,6 +1,6 @@
 [package]
 name = "vmm"
-version = "0.2.1"
+version = "0.3.0"
 lin = ">=0.22.0"
 entry = "src"
 description = "Platform-agnostic pure-Lin microVM orchestrator freezing the HypervisorBackend DIP trait with GuestMemory, ELF64/Mach-O/raw boot loader, VirtIO MMIO v2 devices, QMP/icount RR codec, QCOW2 header/chain validator, and VM host profiles."

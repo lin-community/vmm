@@ -126,21 +126,26 @@ def IcountLedger {
 
 	/// Encodes this ledger into deterministic RFC 8259 JSON.
 	pub fun EncodeJson(self) -> String {
-		let sb = StringBuilder.WithCapacity(64 + self.checkpoints.Len() * 64)
-		sb.Append(#"{"version":1,"checkpoints":["#)
-		var i: I64 = 0
 		let n = self.checkpoints.Len()
+		var enc = json.Encoder.WithCapacity(64 + n * 64)
+		_ = enc.BeginStruct("IcountLedger", 2)
+		_ = enc.WriteFieldI64(0, "version", 1)
+		_ = enc.WriteFieldKey(1, "checkpoints")
+		_ = enc.BeginSeq(n)
+		var i: I64 = 0
 		for i < n {
-			if i > 0 {
-				sb.AppendByte(b',')
-			}
 			let cp = self.checkpoints[i]
-			let esc = json.EscapeString(cp.regDigest)
-			sb.Append(#"{"step":$#{cp.step},"icount":$#{cp.icount},"reg_digest":"$#{esc}"}"#)
+			_ = enc.BeginSeqElem(i)
+			_ = enc.BeginStruct("IcountCheckpoint", 3)
+			_ = enc.WriteFieldU64(0, "step", cp.step)
+			_ = enc.WriteFieldU64(1, "icount", cp.icount)
+			_ = enc.WriteFieldString(2, "reg_digest", cp.regDigest)
+			_ = enc.EndStruct()
 			i += 1
 		}
-		sb.Append("]}")
-		sb.Build()
+		_ = enc.EndSeq()
+		_ = enc.EndStruct()
+		enc.Finish()
 	}
 
 	/// Decodes a JSON-serialized `IcountLedger`, re-validating schema and monotonicity.

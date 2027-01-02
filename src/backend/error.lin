@@ -66,6 +66,7 @@ def VmmError: ToString {
 }
 
 /// Constructs a `VmmError` with the specified kind and diagnostic message.
+@Cold
 pub fun NewVmmError(kind: VmmErrorKind, message: String) -> VmmError {
 	VmmError{ kind: kind; message: message }
 }

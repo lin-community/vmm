@@ -395,34 +395,50 @@ pub fun ParseQmpGreeting(line: String) -> QmpGreeting ! backend.VmmError {
 	})
 }
 
+fun EncodeSimpleQmpCommand(execName: String) -> String {
+	var enc = json.Encoder.WithCapacity(execName.Len() + 16)
+	_ = enc.BeginStruct("QmpCommand", 1)
+	_ = enc.WriteFieldString(0, "execute", execName)
+	_ = enc.EndStruct()
+	enc.Finish()
+}
+
+fun EncodeArgQmpCommand(execName: String, argKey: String, argVal: String) -> String {
+	var enc = json.Encoder.WithCapacity(execName.Len() + argKey.Len() + argVal.Len() + 48)
+	_ = enc.BeginStruct("QmpCommand", 2)
+	_ = enc.WriteFieldString(0, "execute", execName)
+	_ = enc.WriteFieldKey(1, "arguments")
+	_ = enc.BeginStruct("QmpArgs", 1)
+	_ = enc.WriteFieldString(0, argKey, argVal)
+	_ = enc.EndStruct()
+	_ = enc.EndStruct()
+	enc.Finish()
+}
+
 /// Encodes a `QmpCommand` into a compact single-line RFC 8259 QMP JSON string.
 pub fun EncodeQmpCommand(cmd: QmpCommand) -> String ! backend.VmmError {
 	match cmd {
-		.QmpCapabilities => .Ok(#"{"execute":"qmp_capabilities"}"#)
-		.Stop => .Ok(#"{"execute":"stop"}"#)
-		.Cont => .Ok(#"{"execute":"cont"}"#)
-		.QueryStatus => .Ok(#"{"execute":"query-status"}"#)
-		.QueryCpusFast => .Ok(#"{"execute":"query-cpus-fast"}"#)
-		.Quit => .Ok(#"{"execute":"quit"}"#)
+		.QmpCapabilities => .Ok(EncodeSimpleQmpCommand("qmp_capabilities"))
+		.Stop => .Ok(EncodeSimpleQmpCommand("stop"))
+		.Cont => .Ok(EncodeSimpleQmpCommand("cont"))
+		.QueryStatus => .Ok(EncodeSimpleQmpCommand("query-status"))
+		.QueryCpusFast => .Ok(EncodeSimpleQmpCommand("query-cpus-fast"))
+		.Quit => .Ok(EncodeSimpleQmpCommand("quit"))
 		.SaveVm(tag) => {
 			try ValidateSafeSnapshotTag(tag)
-			let hmp = json.EscapeString("savevm " + tag)
-			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+			.Ok(EncodeArgQmpCommand("human-monitor-command", "command-line", "savevm " + tag))
 		}
 		.LoadVm(tag) => {
 			try ValidateSafeSnapshotTag(tag)
-			let hmp = json.EscapeString("loadvm " + tag)
-			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+			.Ok(EncodeArgQmpCommand("human-monitor-command", "command-line", "loadvm " + tag))
 		}
 		.DelVm(tag) => {
 			try ValidateSafeSnapshotTag(tag)
-			let hmp = json.EscapeString("delvm " + tag)
-			.Ok(#"{"execute":"human-monitor-command","arguments":{"command-line":""# + hmp + "\"}}")
+			.Ok(EncodeArgQmpCommand("human-monitor-command", "command-line", "delvm " + tag))
 		}
 		.Screendump(path) => {
 			try ValidateSafePath(path)
-			let esc = json.EscapeString(path)
-			.Ok(#"{"execute":"screendump","arguments":{"filename":""# + esc + "\"}}")
+			.Ok(EncodeArgQmpCommand("screendump", "filename", path))
 		}
 	}
 }
