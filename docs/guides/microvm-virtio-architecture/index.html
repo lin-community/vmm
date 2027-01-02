@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MicroVM DIP, Non-GC mmap Isolation &amp; VirtIO MMIO v2 Guide · vmm 0.3.0 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on engineering guide to vmm 0.3.0 for the Lin Programming Language: implementing HypervisorBackend and SmpHypervisorBackend DIP traits, enforcing non-GC mmap guest memory isolation, booting ELF64/Mach-O kernels, wiring VirtIO MMIO v2 devices, and validating QCOW2/QMP.">
+  <link rel="canonical" href="https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="vmm · Lin Programming Language">
+  <meta property="og:title" content="MicroVM DIP, Non-GC mmap Isolation &amp; VirtIO MMIO v2 Guide — vmm 0.3.0">
+  <meta property="og:description" content="Step-by-step architecture guide for vmm 0.3.0 in Lin Programming Language: HypervisorBackend, SMP multi-vCPU, non-GC mmap isolation, VirtIO MMIO v2, ELF64/Mach-O, and QCOW2/QMP.">
+  <meta property="og:url" content="https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/">
+  <meta property="og:image" content="https://lin-community.github.io/vmm/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="MicroVM DIP &amp; VirtIO MMIO v2 Guide · vmm 0.3.0 for Lin Programming Language">
+  <meta name="twitter:description" content="Build with vmm 0.3.0 in Lin Lang: HypervisorBackend, SmpHypervisorBackend, non-GC mmap isolation, VirtIO MMIO v2, ELF64/Mach-O boot, and QCOW2/QMP.">
+  <meta name="twitter:image" content="https://lin-community.github.io/vmm/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "MicroVM DIP, Non-GC mmap Isolation & VirtIO MMIO v2 Guide — vmm 0.3.0",
+    "description": "Hands-on engineering guide to vmm 0.3.0's HypervisorBackend DIP trait, non-GC mmap guest memory isolation, SMP multi-vCPU runner, ELF64/Mach-O boot loading, VirtIO MMIO v2 bus, and QMP/QCOW2 tooling.",
+    "url": "https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "vmm",
+      "softwareVersion": "0.3.0",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/vmm",
+      "url": "https://lin-community.github.io/vmm/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/vmm.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/vmm.svg" width="30" height="30" alt="">
+        <span class="brand-word">vmm</span>
+        <span class="brand-ver">v0.3.0</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/firecracker-cloud-hypervisor-qemu/">vs Firecracker</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">vmm</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>MicroVM DIP, Non-GC mmap Isolation &amp; VirtIO MMIO v2 Architecture Guide</h1>
+        <p class="subpage-lead">
+          This guide walks through the real APIs of <strong>vmm 0.3.0</strong> for the <strong>Lin Programming Language</strong> (<code>Lin &ge; 0.22.0</code>): adding dependencies, enforcing non-GC <code>mmap</code> guest memory isolation, coordinating SMP multi-vCPU execution with IPIs, loading ELF64 and inspecting Mach-O binaries, routing VirtIO 1.2 MMIO v2 devices, and validating QCOW2 chains and QMP sessions.
+        </p>
+
+        <h2>1. Declare Dependencies in <code>lin.toml</code></h2>
+        <p><code>vmm</code> reuses <code>fs-bare</code> (<code>BlockDevice</code>) and <code>net-bare</code> (<code>NetDevice</code>) directly so block and network devices share a single bare-metal DIP contract:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>lin.toml</span>
+            <button class="code-copy" type="button" data-copy="[dependencies]
+vmm = { pkg = &quot;lin-community/vmm&quot;, version = &quot;^0.3.0&quot; }
+fs_bare = { pkg = &quot;lin-community/fs-bare&quot;, version = &quot;^0.1.1&quot; }
+net_bare = { pkg = &quot;lin-community/net-bare&quot;, version = &quot;^0.1.1&quot; }">
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>[dependencies]
+vmm = { pkg = "lin-community/vmm", version = "^0.3.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }</code></pre>
+        </div>
+
+        <h2>2. Enforce Non-GC <code>mmap</code> Guest Memory Isolation (0.3.0)</h2>
+        <p>Hardware hypervisors (<code>kvm</code>, <code>hvf</code>) map host virtual address (HVA) ranges directly into second-stage page tables (EPT/NPT/Stage-2). Those ranges must never be relocated by a garbage collector and must honor host page alignment (4 KiB on x86_64, 16 KiB on Apple Silicon, or 2 MiB hugepages).</p>
+        <p><code>vmm.mem</code> provides the <code>GuestMemAllocator</code> DIP trait and <code>IsolatedMemRegistry</code> to enforce alignment, guard pages (up to <code>MAX_GUARD_PAGES = 256</code> per side), non-overlapping GPA/HVA spans, read-only protection, and deterministic cleanup:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Non-GC mmap Isolation with IsolatedMemRegistry (vmm.mem)</span>
+            <button class="code-copy" type="button" data-copy="import vmm
+
+fun SetupIsolatedGuestRam() -> U64 ! vmm.VmmError {
+	var alloc = vmm.MockMmapAllocator.New(0x2_0000_0000u64)
+	var reg = vmm.IsolatedMemRegistry.New(.StrictPageAligned)
+
+	// 64 KiB guest RAM aligned to 16 KiB Apple Silicon pages + 2 guard pages per side
+	_ = try reg.AllocateAndRegister(
+		var alloc,
+		0u32,
+		vmm.DEFAULT_RAM_BASE,
+		65536u64,
+		16384u64,
+		.AnonymousMmap,
+		2u32,
+		vmm.MemoryRegionFlags.ReadWriteExec(),
+	)
+
+	// Read-only SharedMemfd firmware slot (writes rejected with ReadOnlyViolation)
+	_ = try reg.AllocateAndRegister(
+		var alloc,
+		1u32,
+		0x2000_0000u64,
+		32768u64,
+		16384u64,
+		.SharedMemfd,
+		1u32,
+		vmm.MemoryRegionFlags.ReadOnly(),
+	)
+
+	let hva = try reg.TranslateGpaToHva(vmm.DEFAULT_RAM_BASE + 4096u64, 4096u64, true)
+	_ = try reg.ReleaseAll(var alloc)
+	.Ok(hva)
+}">
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import vmm
+
+fun SetupIsolatedGuestRam() -> U64 ! vmm.VmmError {
+    var alloc = vmm.MockMmapAllocator.New(0x2_0000_0000u64)
+    var reg = vmm.IsolatedMemRegistry.New(.StrictPageAligned)
+
+    // 64 KiB guest RAM aligned to 16 KiB Apple Silicon pages + 2 guard pages per side
+    _ = try reg.AllocateAndRegister(
+        var alloc,
+        0u32,
+        vmm.DEFAULT_RAM_BASE,
+        65536u64,
+        16384u64,
+        .AnonymousMmap,
+        2u32,
+        vmm.MemoryRegionFlags.ReadWriteExec(),
+    )
+
+    // Read-only SharedMemfd firmware slot (writes rejected with ReadOnlyViolation)
+    _ = try reg.AllocateAndRegister(
+        var alloc,
+        1u32,
+        0x2000_0000u64,
+        32768u64,
+        16384u64,
+        .SharedMemfd,
+        1u32,
+        vmm.MemoryRegionFlags.ReadOnly(),
+    )
+
+    let hva = try reg.TranslateGpaToHva(vmm.DEFAULT_RAM_BASE + 4096u64, 4096u64, true)
+    _ = try reg.ReleaseAll(var alloc)
+    .Ok(hva)
+}</code></pre>
+        </div>
+        <ul>
+          <li><code>MemIsolationPolicy.StrictPageAligned</code> fails closed if <code>nonGc == false</code>, <code>backingKind == .HeapManaged</code>, or either guard page count is <code>0</code>.</li>
+          <li><code>AllocateAndRegister</code> is atomic: if GPA overlap, HVA guard-span overlap, or <code>ProtectRegion</code> fails, the newly allocated host region is freed immediately before returning <code>.Err(...)</code>.</li>
+        </ul>
+
+        <h2>3. Coordinate SMP Multi-vCPU Execution &amp; IPIs (0.3.0)</h2>
+        <p>Without breaking existing <code>HypervisorBackend</code> implementors, <code>vmm.backend</code> adds the companion <code>SmpHypervisorBackend</code> trait covering vCPU lifecycle states (<code>Created</code>, <code>Running</code>, <code>Halted</code>, <code>WaitingIpi</code>, <code>Stopped</code>), host CPU affinity masks, asynchronous kicks, and bounded IPI queues (<code>MAX_PENDING_IPIS = 64</code>).</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>SMP Multi-vCPU Topology, Affinity, IPI &amp; Round-Robin Runner</span>
+            <button class="code-copy" type="button" data-copy="import fs_bare
+import net_bare
+import vmm
+import vmm.machine
+
+fun RunDualVcpu(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice) -> vmm.SmpRunReport ! vmm.VmmError {
+	let topo = vmm.VcpuTopology.Symmetric(2u32)
+	try topo.Validate(16i32)
+
+	let cfg = vmm.VmConfig{ arch: .Aarch64; vcpuCount: 2i32; memoryBytes: 65536u64; enableIrqChip: true }
+	var hyp = vmm.MockHypervisorBackend.New()
+	var vm = try machine.MicroVm[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+		var hyp, cfg, vmm.DEFAULT_RAM_BASE, disk, nic, 77u64,
+	)
+
+	try vm.backend.SetVcpuAffinity(vm.vmId, 0u32, 0x1u64)
+	try vm.backend.SetVcpuAffinity(vm.vmId, 1u32, 0x2u64)
+	_ = try vm.backend.SendIpi(vm.vmId, vmm.IpiMessage.Unicast(0u32, 1u32, 0xF0u32))
+	try vm.backend.KickVcpu(vm.vmId, 0u32)
+
+	let cpus: List[U32] = [0u32, 1u32]
+	let rep = try machine.RunSmpRoundRobin(var vm, cpus, 1u64, 8u64)
+	try vm.Destroy()
+	.Ok(rep)
+}">
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import fs_bare
+import net_bare
+import vmm
+import vmm.machine
+
+fun RunDualVcpu(disk: fs_bare.MemoryBlockDevice, nic: net_bare.LoopbackNetDevice) -> vmm.SmpRunReport ! vmm.VmmError {
+    let topo = vmm.VcpuTopology.Symmetric(2u32)
+    try topo.Validate(16i32)
+
+    let cfg = vmm.VmConfig{ arch: .Aarch64; vcpuCount: 2i32; memoryBytes: 65536u64; enableIrqChip: true }
+    var hyp = vmm.MockHypervisorBackend.New()
+    var vm = try machine.MicroVm[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].New(
+        var hyp, cfg, vmm.DEFAULT_RAM_BASE, disk, nic, 77u64,
+    )
+
+    try vm.backend.SetVcpuAffinity(vm.vmId, 0u32, 0x1u64)
+    try vm.backend.SetVcpuAffinity(vm.vmId, 1u32, 0x2u64)
+    _ = try vm.backend.SendIpi(vm.vmId, vmm.IpiMessage.Unicast(0u32, 1u32, 0xF0u32))
+    try vm.backend.KickVcpu(vm.vmId, 0u32)
+
+    let cpus: List[U32] = [0u32, 1u32]
+    let rep = try machine.RunSmpRoundRobin(var vm, cpus, 1u64, 8u64)
+    try vm.Destroy()
+    .Ok(rep)
+}</code></pre>
+        </div>
+
+        <h2>4. VirtIO 1.2 MMIO v2 Device Bus &amp; Deterministic Address Map</h2>
+        <p>When a vCPU returns <code>VcpuExit.MmioRead(addr, size)</code> or <code>VcpuExit.MmioWrite(addr, size, val)</code>, <code>MicroVm.RunVcpu</code> dispatches directly to <code>vmm.virtio.MmioBus[D, N]</code>, which maps four 4 KiB slots starting at <code>DEFAULT_MMIO_BASE = 0x0A00_0000</code> and raises the corresponding IRQ via <code>HypervisorBackend.InjectIrq</code>:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>MMIO Base GPA</th>
+                <th>Device ID</th>
+                <th>IRQ Line</th>
+                <th>Backing Contract</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>VirtioConsole</code></td>
+                <td><code>0x0A00_0000</code></td>
+                <td><code>3</code></td>
+                <td><code>1</code></td>
+                <td>Built-in RX/TX serial ring buffer</td>
+              </tr>
+              <tr>
+                <td><code>VirtioBlk[D]</code></td>
+                <td><code>0x0A00_1000</code></td>
+                <td><code>2</code></td>
+                <td><code>2</code></td>
+                <td><code>fs_bare.BlockDevice</code> (<code>IN</code>/<code>OUT</code>/<code>FLUSH</code>/<code>GET_ID</code>)</td>
+              </tr>
+              <tr>
+                <td><code>VirtioNet[N]</code></td>
+                <td><code>0x0A00_2000</code></td>
+                <td><code>1</code></td>
+                <td><code>3</code></td>
+                <td><code>net_bare.NetDevice</code> (<code>virtio_net_hdr_v1</code> RX/TX)</td>
+              </tr>
+              <tr>
+                <td><code>VirtioRng</code></td>
+                <td><code>0x0A00_3000</code></td>
+                <td><code>4</code></td>
+                <td><code>4</code></td>
+                <td>Deterministic seeded entropy source</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Every split virtqueue enforces power-of-two ring sizes (<code>DEFAULT_QUEUE_MAX_SIZE = 128</code>), bounds-checked descriptor indices, and <code>MAX_DESC_CHAIN_LEN = 32</code> to prevent malicious guests from locking the VMM with cyclic descriptor chains.</p>
+
+        <h2>5. ELF64 / Mach-O Boot Loading, QCOW2 Validation &amp; QMP/icount RR</h2>
+        <ul>
+          <li><strong>Boot Loaders (<code>vmm.boot</code>):</strong> Call <code>vm.LoadElf64Kernel(elf)</code> to validate ELF64 headers, load all <code>PT_LOAD</code> segments with automatic BSS zero-fill, and initialize vCPU 0's <code>pc</code>. For macOS binaries, call <code>vmm.ParseMachoHeader(bytes)</code> to enumerate thin or Fat Universal slices and check <code>LC_CODE_SIGNATURE</code> (<code>0x1d</code>).</li>
+          <li><strong>Fail-Closed QCOW2 Chain Check (<code>vmm.qcow2</code>):</strong> Run <code>vmm.ValidateBackingChain(rootPath, readHeaderFn, maxDepth)</code> before attaching untrusted disk images. It parses big-endian v2/v3 headers and rejects <code>..</code> traversal, absolute escapes, backing cycles, unknown magic, and encrypted images (<code>cryptMethod != 0</code>).</li>
+          <li><strong>QMP &amp; Deterministic Replay (<code>vmm.qmp</code>):</strong> Drive external QEMU instances with <code>vmm.EncodeQmpCommand</code> (backed by <code>std.json.Encoder</code> in <code>0.3.0</code>) and <code>QmpSession</code>, and detect record/replay divergence using <code>IcountLedger.Record</code> + <code>Compare</code> + <code>EncodeJson</code>/<code>DecodeJson</code>.</li>
+          <li><strong>Host Profile Pre-Flight (<code>vmm.machine</code>):</strong> Query <code>vmm.FindVmProfile("linux-kvm-x64")</code> or <code>vmm.RenderProfilesJson()</code> and call <code>vmm.ValidateProfileHost(...)</code> to verify OS, CPU architecture, <code>/dev/kvm</code> readiness, and free disk GiB before boot.</li>
+        </ul>
+
+        <h2>6. Verify Your Integration Locally</h2>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Quality Gates (Lin &ge; 0.22.0)</span>
+            <button class="code-copy" type="button" data-copy="lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache . && lin test --no-cache --race .">
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --race .</code></pre>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span><a href="../../">&larr; Back to vmm Home</a> &middot; <a href="../../vs/firecracker-cloud-hypervisor-qemu/">vmm vs Firecracker / Cloud Hypervisor / QEMU</a></span>
+        <span>vmm v0.3.0 &middot; Lin Programming Language &middot; Apache-2.0</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

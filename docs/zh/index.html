@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>vmm 0.3.0 · Lin Programming Language 纯 Lin 微型虚拟机（MicroVM）编排器与 HypervisorBackend DIP</title>
+  <meta name="description" content="vmm 0.3.0（Lin Programming Language / Lin Lang）：平台无关纯 Lin（0 unsafe、0 FFI）微型虚拟机 microVM 编排器，冻结 HypervisorBackend 与 SmpHypervisorBackend DIP 契约，内置非 GC mmap 内存隔离、ELF64/Mach-O/裸内核加载器、VirtIO MMIO v2 设备、QMP 与 icount RR 编解码、QCOW2 校验及主机画像。">
+  <link rel="canonical" href="https://lin-community.github.io/vmm/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/vmm/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/vmm/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/vmm/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="vmm · Lin Programming Language">
+  <meta property="og:title" content="vmm 0.3.0 · Lin Lang 纯 Lin 微型虚拟机编排器与 HypervisorBackend DIP">
+  <meta property="og:description" content="冻结 HypervisorBackend 与 SMP 多核 DIP 契约，提供非 GC mmap 客户机内存隔离、VirtIO 1.2 MMIO v2 设备总线、ELF64/Mach-O 引导解析、QMP/icount RR 账本与 QCOW2 fail-closed 依赖链校验。">
+  <meta property="og:url" content="https://lin-community.github.io/vmm/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/vmm/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="vmm 0.3.0 · Lin Programming Language 纯 Lin 微型虚拟机编排器">
+  <meta name="twitter:description" content="0 unsafe、0 FFI 纯 Lin microVM 编排器：HypervisorBackend + SMP DIP、非 GC mmap 隔离、VirtIO MMIO v2、ELF64/Mach-O、QMP/icount RR 与 QCOW2 校验。">
+  <meta name="twitter:image" content="https://lin-community.github.io/vmm/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "vmm",
+    "alternateName": "vmm for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.0",
+    "codeRepository": "https://github.com/lin-community/vmm",
+    "url": "https://lin-community.github.io/vmm/zh/",
+    "inLanguage": "zh-CN",
+    "description": "平台无关纯 Lin 微型虚拟机（microVM）编排器，冻结 HypervisorBackend DIP 契约，支持 SMP 多 vCPU 协作、非 GC mmap 内存隔离、GuestMemory 脏页追踪、ELF64/Mach-O/裸内核加载器、VirtIO MMIO v2 设备、QMP 与 icount RR 编解码、QCOW2 校验及主机配置画像。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/vmm.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-bus" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16M8 4v16m8-16v16"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M8 13h8m-8 4h5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6m8 14h8"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#explorer">跳转到交互浏览器</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/vmm.svg" width="30" height="30" alt="">
+        <span class="brand-word">vmm</span>
+        <span class="brand-ver">v0.3.0</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#explorer">架构浏览器</a>
+        <a href="#contracts">DIP 契约</a>
+        <a href="#dag">分层 DAG</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/firecracker-cloud-hypervisor-qemu/">竞品对比</a>
+        <a href="../guides/microvm-virtio-architecture/">架构指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/vmm" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.3.0 &middot; 0 unsafe &middot; 0 FFI &middot; 0 循环导入</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">平台无关的纯 Lin 微型虚拟机编排器。</h1>
+          <p class="hero-lead">
+            <strong>vmm</strong> 面向 <strong>Lin Programming Language</strong> 冻结了 <code>HypervisorBackend</code> DIP 契约（供 <code>kvm</code>、<code>hvf</code> 与 <code>oci-runtime</code> 消费），并在 <code>0.3.0</code> 中新增非 GC <code>mmap</code> 客户机内存隔离契约、<code>SmpHypervisorBackend</code> 多 vCPU 协作接口、OASIS VirtIO 1.2 MMIO v2 设备族、ELF64/Mach-O/裸内核加载器、QMP 与 <code>icount</code> RR 账本以及 fail-closed QCOW2 校验器。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#explorer">
+              <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
+              <span>交互式内存与 MMIO 浏览器</span>
+            </a>
+            <a class="btn secondary" href="../guides/microvm-virtio-architecture/">
+              <span>阅读架构实战指南</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/vmm">
+              <span>lin add lin-community/vmm</span>
+              <span class="copied-tag" data-copy-label>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">0 / 0</div>
+              <div class="kpi-lbl">unsafe 与 C FFI 行数</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">4.04 GB/s</div>
+              <div class="kpi-lbl">ELF64 加载（944 ns，0 分配）</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">3.20 GB/s</div>
+              <div class="kpi-lbl">GuestMem 4K 读写（0 分配）</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">6 / 6</div>
+              <div class="kpi-lbl">跨目标 0 警告验证通过</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>vmm.backend · 冻结的 HypervisorBackend DIP 契约</span>
+            <button class="code-copy" type="button" data-copy="pub trait HypervisorBackend {
+	pub fun Capabilities(self) -> BackendCapabilities
+	pub fun CreateVm(var self, config: VmConfig) -> U32 ! VmmError
+	pub fun DestroyVm(var self, vmId: U32) -> Unit ! VmmError
+	pub fun MapMemory(var self, vmId: U32, mapping: GuestMemMapping, hostBacking: List[U8]) -> Unit ! VmmError
+	pub fun UnmapMemory(var self, vmId: U32, slotId: U32) -> Unit ! VmmError
+	pub fun CreateVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError
+	pub fun GetRegs(self, vmId: U32, vcpuId: U32) -> VcpuRegs ! VmmError
+	pub fun SetRegs(var self, vmId: U32, vcpuId: U32, regs: VcpuRegs) -> Unit ! VmmError
+	pub fun RunVcpu(var self, vmId: U32, vcpuId: U32) -> VcpuExit ! VmmError
+	pub fun CompleteMmioRead(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun CompleteIoIn(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+	pub fun InjectIrq(var self, vmId: U32, irqLine: U32, level: Bool) -> Unit ! VmmError
+}">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>复制</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>// Layer 0 (vmm.backend)：冻结 DIP 契约（0 unsafe，0 FFI）
+pub trait HypervisorBackend {
+    pub fun Capabilities(self) -> BackendCapabilities
+    pub fun CreateVm(var self, config: VmConfig) -> U32 ! VmmError
+    pub fun DestroyVm(var self, vmId: U32) -> Unit ! VmmError
+    pub fun MapMemory(var self, vmId: U32, mapping: GuestMemMapping, hostBacking: List[U8]) -> Unit ! VmmError
+    pub fun UnmapMemory(var self, vmId: U32, slotId: U32) -> Unit ! VmmError
+    pub fun CreateVcpu(var self, vmId: U32, vcpuId: U32) -> Unit ! VmmError
+    pub fun GetRegs(self, vmId: U32, vcpuId: U32) -> VcpuRegs ! VmmError
+    pub fun SetRegs(var self, vmId: U32, vcpuId: U32, regs: VcpuRegs) -> Unit ! VmmError
+    pub fun RunVcpu(var self, vmId: U32, vcpuId: U32) -> VcpuExit ! VmmError
+    pub fun CompleteMmioRead(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+    pub fun CompleteIoIn(var self, vmId: U32, vcpuId: U32, value: U64) -> Unit ! VmmError
+    pub fun InjectIrq(var self, vmId: U32, irqLine: U32, level: Bool) -> Unit ! VmmError
+}
+
+// 0.3.0 增量 SMP 契约：SmpHypervisorBackend
+// VcpuCount · GetVcpuState · KickVcpu · SendIpi · DrainPendingIpis · SetVcpuAffinity</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="explorer" aria-labelledby="expTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式架构验证块</div>
+          <h2 id="expTitle">MicroVM 客户机内存、VirtIO MMIO v2 与后端 DIP 浏览器</h2>
+          <p>按需切换 <code>vmm@0.3.0</code> 真实配置项——引导镜像格式、SMP vCPU 数量、非 GC <code>mmap</code> 隔离策略、VirtIO 1.2 MMIO v2 设备与宿主机后端画像，实时查看确定性 GPA/MMIO 地址映射、DIP 边界保证、实测基准指标与可复制纯 Lin 编排代码。</p>
+        </div>
+
+        <div class="builder-grid">
+          <div class="panel">
+            <h3>1. 选择 MicroVM 拓扑与契约配置</h3>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">引导镜像格式（<code>vmm.boot</code>）</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-boot="elf64">ELF64 内核</button>
+                <button class="seg-btn" type="button" data-boot="macho">Mach-O 32/64/Fat</button>
+                <button class="seg-btn" type="button" data-boot="raw">裸二进制内核</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">SMP 多核 vCPU 数量（<code>VcpuTopology.Symmetric</code>）</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-vcpu="1">1 vCPU</button>
+                <button class="seg-btn active" type="button" data-vcpu="2">2 vCPUs</button>
+                <button class="seg-btn" type="button" data-vcpu="4">4 vCPUs</button>
+                <button class="seg-btn" type="button" data-vcpu="8">8 vCPUs</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">客户机内存隔离策略（<code>vmm.mem</code> 0.3.0）</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-mem="standard">Standard（4 KiB）</button>
+                <button class="seg-btn" type="button" data-mem="strict4k">Strict mmap 4 KiB</button>
+                <button class="seg-btn active" type="button" data-mem="strict16k">Strict 16 KiB（Apple）</button>
+                <button class="seg-btn" type="button" data-mem="memfd2m">SharedMemfd 2 MiB</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">虚拟化后端画像（<code>HypervisorBackend</code> DIP）</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-backend="mock">Mock（纯 Lin 离线）</button>
+                <button class="seg-btn" type="button" data-backend="kvm">KVM（linux-kvm-x64）</button>
+                <button class="seg-btn" type="button" data-backend="hvf">HVF（macos27-arm64）</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">VirtIO MMIO v2 总线设备（<code>vmm.virtio.MmioBus</code>）</span>
+              <div class="toggle-list">
+                <label class="toggle-item">
+                  <input type="checkbox" id="devConsole" checked>
+                  <div>
+                    <strong><code>VirtioConsole</code></strong>
+                    <span>0x0A00_0000 &middot; IRQ 1</span>
+                  </div>
+                </label>
+                <label class="toggle-item">
+                  <input type="checkbox" id="devBlk" checked>
+                  <div>
+                    <strong><code>VirtioBlk[D]</code></strong>
+                    <span>0x0A00_1000 &middot; fs_bare</span>
+                  </div>
+                </label>
+                <label class="toggle-item">
+                  <input type="checkbox" id="devNet" checked>
+                  <div>
+                    <strong><code>VirtioNet[N]</code></strong>
+                    <span>0x0A00_2000 &middot; net_bare</span>
+                  </div>
+                </label>
+                <label class="toggle-item">
+                  <input type="checkbox" id="devRng" checked>
+                  <div>
+                    <strong><code>VirtioRng</code></strong>
+                    <span>0x0A00_3000 &middot; IRQ 4</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <span class="ctrl-label">实时 GPA / VirtIO MMIO v2 地址空间映射</span>
+            <div class="mmio-map" id="vmmMmioMap" aria-live="polite"></div>
+            <div class="posture-badges" id="vmmDipBadges" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>生成的纯 Lin vmm@0.3.0 编排代码片段</span>
+              <button class="code-copy" id="copyVmmCode" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>复制代码</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="vmmCodeOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="contracts" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">0.3.0 协议与 DIP 能力矩阵</div>
+          <h2 id="capTitle">六大纯 Lin 虚拟化核心子系统</h2>
+          <p><code>vmm</code> 将全部虚拟化协议、边界校验、VirtIO 设备状态机与内存隔离不变量沉淀为零 FFI 纯 Lin 内核，可在 Linux、macOS、Windows、WASI 与 JS 下无警告通过静态检查。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>冻结 DIP + SMP 多 vCPU</h3>
+            <p>保持 12 方法 <code>HypervisorBackend</code> 稳定不变，增量提供 <code>SmpHypervisorBackend</code>（<code>VcpuTopology</code>、<code>VcpuState</code>、单播/广播 <code>IpiMessage</code> 且上限 <code>MAX_PENDING_IPIS = 64</code>、<code>KickVcpu</code>、亲和性绑定）与确定性 <code>RunSmpRoundRobin</code>。</p>
+            <div class="card-meta">src/backend/ &middot; src/machine/smp_runner.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>非 GC mmap 内存隔离契约</h3>
+            <p><code>GuestMemAllocator</code> DIP 与 <code>IsolatedMemRegistry</code> 强制校验 <code>StrictPageAligned</code>（4 KiB / 16 KiB / 2 MiB 页对齐）、双侧保护页（最多 <code>256</code>）、GPA 与 HVA 保护区零重叠、只读访问拦截及注册失败自动回滚释放。</p>
+            <div class="card-meta">src/mem/isolation.lin &middot; GuestMemory 4K 脏页追踪</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-bus"></use></svg></div>
+            <h3>VirtIO 1.2 MMIO v2 设备总线</h3>
+            <p>实现 OASIS VirtIO 1.2 MMIO v2 寄存器组（魔数 <code>0x7472_6976</code>、版本 2、厂商 <code>LINV</code>）与 Split Virtqueue 环遍历（内置 <code>MAX_DESC_CHAIN_LEN = 32</code> 防环 DoS），直连 <code>fs-bare</code> 与 <code>net-bare</code>。</p>
+            <div class="card-meta">src/virtio/ &middot; 零重复复用 fs-bare / net-bare</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg></div>
+            <h3>ELF64 / Mach-O / 裸内核加载</h3>
+            <p><code>LoadElf64</code> 校验魔数、64 位小端、<code>e_machine</code>（<code>x86_64</code>/<code>aarch64</code>/<code>riscv64</code>）、<code>p_filesz &lt;= p_memsz</code> 并自动清零 BSS；<code>ParseMachoHeader</code> 解析 Mach-O 32/64 与 Fat Universal 镜像并检测 <code>LC_CODE_SIGNATURE</code>（<code>0x1d</code>）。</p>
+            <div class="card-meta">src/boot/elf.lin &middot; src/boot/macho.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg></div>
+            <h3>QMP JSON 与 icount RR 账本</h3>
+            <p>纯 Lin QMP 编解码器（<code>0.3.0</code> 迁移至 <code>std.json.Encoder</code>）与 <code>QmpSession</code> 状态机覆盖 <code>qmp_capabilities</code>、<code>stop</code>/<code>cont</code>、<code>savevm</code>/<code>loadvm</code> 与 <code>screendump</code>，配合 <code>IcountLedger</code> 完成确定性回放分叉检测。</p>
+            <div class="card-meta">src/qmp/qmp.lin &middot; src/qmp/qmp_rr.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>QCOW2 校验器与主机画像</h3>
+            <p>解析大端 QCOW2 v2/v3 头部（<code>QFI\xfb</code>），fail-closed <code>ValidateBackingChain</code> 拒绝 <code>..</code> 路径穿越、越界绝对路径、循环引用与加密镜像（<code>cryptMethod != 0</code>）；内置 4 套声明式 <code>VmProfile</code> 与 <code>ValidateProfileHost</code>。</p>
+            <div class="card-meta">src/qcow2/qcow2.lin &middot; src/machine/profile.lin</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="dag" aria-labelledby="dagTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">五层严格无环 DAG</div>
+          <h2 id="dagTitle">零循环导入与确定性 VirtIO MMIO v2 地址表</h2>
+          <p>自底向上的严格分层让宿主机虚拟化后端（<code>kvm</code>、<code>hvf</code>、<code>oci-runtime</code>）只需依赖 Layer 0 <code>vmm.backend</code>，无需反向引入设备层或整机编排层。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>层级与模块</th>
+                <th>源码文件</th>
+                <th>冻结契约与核心导出</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Layer 4</strong> &middot; <code>vmm</code></td>
+                <td><code>src/vmm.lin</code></td>
+                <td>根门面层，统一重导出各层类型、常量与辅助函数。</td>
+              </tr>
+              <tr>
+                <td><strong>Layer 3</strong> &middot; <code>vmm.machine</code></td>
+                <td><code>microvm.lin</code>, <code>profile.lin</code>, <code>smp_runner.lin</code></td>
+                <td><code>MicroVm[B, D, N]</code>、<code>DEFAULT_RAM_BASE = 0x1000_0000</code>、<code>RunSmpRoundRobin</code>、<code>BuiltinVmProfiles</code>（<code>macos26-x64</code>、<code>macos27-arm64</code>、<code>linux-kvm-x64</code>、<code>linux-tcg-rr</code>）、<code>ValidateProfileHost</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>Layer 2</strong> &middot; <code>vmm.virtio</code></td>
+                <td><code>mmio.lin</code>, <code>bus.lin</code>, <code>console.lin</code>, <code>blk.lin</code>, <code>net.lin</code>, <code>rng.lin</code></td>
+                <td><code>MmioBus[D, N]</code>（基址 <code>0x0A00_0000</code>）：<code>VirtioConsole</code>（+<code>0x0000</code>，IRQ 1）、<code>VirtioBlk[D]</code>（+<code>0x1000</code>，IRQ 2）、<code>VirtioNet[N]</code>（+<code>0x2000</code>，IRQ 3）、<code>VirtioRng</code>（+<code>0x3000</code>，IRQ 4）。</td>
+              </tr>
+              <tr>
+                <td><strong>Layer 2</strong> &middot; <code>vmm.boot</code></td>
+                <td><code>elf.lin</code>, <code>macho.lin</code></td>
+                <td><code>LoadElf64</code>、<code>LoadRawKernel</code>、<code>BuildMinimalElf64</code>、<code>IsMachoMagic</code>、<code>ParseMachoHeader</code>（<code>LC_CODE_SIGNATURE = 0x1d</code>）。</td>
+              </tr>
+              <tr>
+                <td><strong>Layer 1</strong> &middot; <code>vmm.mem</code>, <code>qmp</code>, <code>qcow2</code></td>
+                <td><code>guest_mem.lin</code>, <code>isolation.lin</code>, <code>qmp*.lin</code>, <code>qcow2.lin</code></td>
+                <td><code>GuestMemory</code>（SIMD 拷贝与 4 KiB 脏页追踪）、<code>GuestMemAllocator</code> + <code>IsolatedMemRegistry</code>、<code>QmpSession</code> + <code>IcountLedger</code>、<code>ParseQcow2Header</code> + <code>ValidateBackingChain</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>Layer 0</strong> &middot; <code>vmm.backend</code></td>
+                <td><code>error.lin</code>, <code>hypervisor.lin</code>, <code>smp.lin</code>, <code>mock.lin</code></td>
+                <td>冻结 <code>HypervisorBackend</code>、增量 <code>SmpHypervisorBackend</code>、<code>VcpuExit</code>、<code>VcpuTopology</code>、<code>IpiMessage</code> 及离线 <code>MockHypervisorBackend</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Lin 实测基准与跨目标验证</div>
+          <h2 id="benchTitle">热路径零分配（0 B / 0 allocs）</h2>
+          <p>在 <code>aarch64-macos</code>（<code>lin 0.22.0-rc.1</code>，纯 Lin，<code>0 unsafe</code>，<code>0</code> FFI）下运行 <code>lin bench --opt speed --samples 5 --time 200ms .</code> 实测。全部 6 个目标（<code>native</code>、<code>x86_64-linux</code>、<code>aarch64-linux</code>、<code>x86_64-windows</code>、<code>wasm32-wasi</code>、<code>js-none</code>）均以 <code>0</code> 警告通过 <code>lin check --deny-warnings --include-tests</code>，<code>22</code> 项测试通过 <code>--no-cache</code> 与 <code>--race</code>。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th><code>0.1.0</code> 中位数</th>
+                <th>优化后中位数</th>
+                <th>加速比</th>
+                <th>吞吐量</th>
+                <th>B/op &middot; allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchVmmGuestMemRw4K</code></td>
+                <td>6.4 &mu;s（1.19 GB/s）</td>
+                <td><strong>2.4 &mu;s</strong></td>
+                <td><strong>2.67&times;</strong></td>
+                <td>3.20 GB/s</td>
+                <td>0 B &middot; 0 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchVmmVirtioBlkRead512</code></td>
+                <td>46.5 &mu;s（4.8 KB，6 allocs）</td>
+                <td><strong>2.7 &mu;s</strong></td>
+                <td><strong>17.2&times;</strong></td>
+                <td>183.6 MB/s</td>
+                <td>0 B &middot; 0 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchVmmElf64Load</code></td>
+                <td>3.8 &mu;s（1020.5 MB/s）</td>
+                <td><strong>944.3 ns</strong></td>
+                <td><strong>4.02&times;</strong></td>
+                <td>4.04 GB/s</td>
+                <td>0 B &middot; 0 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchVmmVirtioNetTx64</code></td>
+                <td>&mdash;</td>
+                <td><strong>656.1 ns</strong></td>
+                <td>&mdash;</td>
+                <td>93.0 MB/s</td>
+                <td>0 B &middot; 0 allocs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>诚实能力边界说明：</strong><code>vmm</code> 定位为平台无关的纯 Lin 编排器与协议/契约库，自身不直接调用 <code>/dev/kvm</code> <code>ioctl</code> 或 macOS <code>Hypervisor.framework</code> C 接口——硬件虚拟化执行由实现 <code>HypervisorBackend</code> 的独立 FFI 后端包（<code>lin-community/kvm</code>、<code>lin-community/hvf</code>）承载。同时，<code>vmm.boot</code> 负责 ELF64/裸内核装载与 Mach-O 头解析（不包含 ACPI/DeviceTree/XNU 引导表构造），<code>vmm.qcow2</code> 专注于镜像头与 fail-closed 依赖链安全校验（未内置 L1/L2 簇块读写 I/O），<code>RunSmpRoundRobin</code> 提供确定性协作式多核轮转（多线程并行 vCPU 调度归属具体原生宿主机运行器）。
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">深度专题</div>
+          <h2 id="deepTitle">生态竞品对比与架构实战指南</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/firecracker-cloud-hypervisor-qemu/">
+            <div>
+              <h3>vmm vs Firecracker vs Cloud Hypervisor vs QEMU</h3>
+              <p>从纯 Lin DIP 架构解耦、离线 Mock 可测性、VirtIO MMIO v2、QMP/QCOW2 校验与硬件生态成熟度等维度进行诚实技术对比。</p>
+            </div>
+            <span class="link-card-cta">查看对比 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/microvm-virtio-architecture/">
+            <div>
+              <h3>MicroVM DIP、非 GC mmap 隔离与 VirtIO 架构实战指南</h3>
+              <p>深入解析 <code>HypervisorBackend</code>、<code>SmpHypervisorBackend</code>、<code>IsolatedMemRegistry</code>、ELF64/Mach-O 加载、VirtIO MMIO v2 总线及 QCOW2/QMP 校验用法。</p>
+            </div>
+            <span class="link-card-cta">阅读指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>vmm &middot; Lin Programming Language</h4>
+          <p>平台无关纯 Lin 微型虚拟机（microVM）编排器（v0.3.0，Apache-2.0）。零外部 CDN，零 unsafe，零 C/FFI 依赖。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../">English Official Site</a></li>
+            <li><a href="../vs/firecracker-cloud-hypervisor-qemu/">vmm vs Firecracker / QEMU</a></li>
+            <li><a href="../guides/microvm-virtio-architecture/">MicroVM 与 VirtIO 架构指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest 生态矩阵</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 纯 Lin 开发套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 加密归档工具</a></li>
+            <li><a href="https://github.com/lin-community/lin-os" target="_blank" rel="noopener noreferrer">lin-os &middot; 纯 Lin 操作系统内核</a></li>
+            <li><a href="https://lin-community.github.io/oakbox/" target="_blank" rel="noopener noreferrer">Oakbox &middot; 沙箱运行时</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>开源仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/vmm" target="_blank" rel="noopener noreferrer">lin-community/vmm</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">lin-community/awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>vmm v0.3.0 &middot; Apache-2.0 协议 &middot; Lin Programming Language</span>
+        <span>自托管 Inter Variable 字体 &middot; 零外部 CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

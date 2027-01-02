@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://lin-community.github.io/vmm/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://lin-community.github.io/vmm/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/vmm/zh/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/vmm/" />
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/vmm/zh/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://lin-community.github.io/vmm/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/vmm/zh/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/vmm/" />
+    <changefreq>weekly</changefreq>
+    <priority>0.95</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/vmm/vs/firecracker-cloud-hypervisor-qemu/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/vmm/guides/microvm-virtio-architecture/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/vmm/llms.txt</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+</urlset>

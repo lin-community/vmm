@@ -1,0 +1,51 @@
+# vmm 0.3.0 — LLM Quick Index (Lin Programming Language, Lin >= 0.22.0)
+
+> Platform-agnostic pure-Lin microVM orchestrator (`lin-community/vmm`, Apache-2.0): 0 `unsafe`, 0 C/FFI dependencies. Freezes the `HypervisorBackend` DIP contract and adds non-GC mmap guest memory isolation, SMP multi-vCPU coordination, VirtIO MMIO v2 devices, ELF64/Mach-O/raw boot loading, QMP + `icount` RR codec, QCOW2 backing-chain validation, and declarative VM profiles.
+> Official Docs: https://lin-community.github.io/vmm/
+
+## Install (`lin.toml`)
+```toml
+[dependencies]
+vmm = { pkg = "lin-community/vmm", version = "^0.3.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
+```
+
+## Acyclic 5-Layer DAG Architecture (`0` Import Cycles)
+- Layer 4 (`vmm`, `src/vmm.lin`): Root facade re-exporting types, constants, and helpers.
+- Layer 3 (`vmm.machine`, `src/machine/{microvm,profile,smp_runner}.lin`): `MicroVm[B, D, N]` (`DEFAULT_RAM_BASE = 0x1000_0000`), `RunSmpRoundRobin`, `VmRunReport`, `SmpRunReport`, `BuiltinVmProfiles` (`macos26-x64`, `macos27-arm64`, `linux-kvm-x64`, `linux-tcg-rr`), `FindVmProfile`, `RenderProfilesJson` (`std.json.Encoder`), `ValidateProfileHost`.
+- Layer 2 (`vmm.virtio`, `src/virtio/{mmio,console,blk,net,rng,bus}.lin`): OASIS VirtIO 1.2 MMIO v2 transport (`VIRTIO_MMIO_MAGIC = 0x7472_6976`, `VIRTIO_MMIO_VERSION = 2`, `VIRTIO_VENDOR_ID = 0x4C49_4E56`, `MAX_DESC_CHAIN_LEN = 32`, `DEFAULT_QUEUE_MAX_SIZE = 128`) and `MmioBus[D, N]` (`DEFAULT_MMIO_BASE = 0x0A00_0000`, 4 KiB slots):
+  - `VirtioConsole`: `0x0A00_0000` (Device ID 3, IRQ 1)
+  - `VirtioBlk[D]`: `0x0A00_1000` (Device ID 2, IRQ 2, reuses `fs_bare.BlockDevice`: `IN`/`OUT`/`FLUSH`/`GET_ID`)
+  - `VirtioNet[N]`: `0x0A00_2000` (Device ID 1, IRQ 3, reuses `net_bare.NetDevice`: `virtio_net_hdr_v1` RX/TX)
+  - `VirtioRng`: `0x0A00_3000` (Device ID 4, IRQ 4)
+- Layer 2 (`vmm.boot`, `src/boot/{elf,macho}.lin`): `LoadElf64` (`x86_64`/`aarch64`/`riscv64`, `ELF64_MAX_PHNUM = 64`, `p_filesz <= p_memsz`, overflow checks, BSS zero-fill), `LoadRawKernel`, `IsMachoMagic`, `ParseMachoHeader` (Mach-O 32/64 & Fat Universal Binary + `LC_CODE_SIGNATURE = 0x1d`).
+- Layer 1 (`vmm.mem`, `src/mem/{guest_mem,isolation}.lin`):
+  - `GuestMemory` (`GUEST_PAGE_SIZE = 4096`, `MAX_REGION_SIZE = 1 GiB`, contiguous/sparse GPA regions, SIMD copies, read-only enforcement, 4 KiB dirty-page tracking).
+  - Non-GC mmap isolation contract (`0.3.0`): `GuestMemAllocator` DIP trait (`AllocRegion`, `FreeRegion`, `ProtectRegion`), `MemBackingKind` (`AnonymousMmap`, `SharedMemfd`, `FileBacked`, `HeapManaged`), `MemIsolationPolicy` (`StrictPageAligned`, `Standard`), `HostMemDescriptor` (`MIN_ISOLATION_PAGE_SIZE = 4096`, `MAX_GUARD_PAGES = 256`), `IsolatedMemRegistry` (atomic `AllocateAndRegister`, GPA & HVA guard-span overlap rejection, `TranslateGpaToHva`, `ReleaseAll`), `MockMmapAllocator`.
+- Layer 1 (`vmm.qmp`, `src/qmp/{qmp,qmp_rr}.lin`): Pure-Lin QMP JSON codec (`ParseQmpGreeting`, `EncodeQmpCommand` via `std.json.Encoder`, `ParseQmpResponse`, `QmpSession`) and deterministic `IcountLedger` (`Record`, `Compare`, `EncodeJson`, `DecodeJson`, `ComputeRegsDigest`).
+- Layer 1 (`vmm.qcow2`, `src/qcow2/qcow2.lin`): Big-endian QCOW2 v2/v3 parser (`ParseQcow2Header`, `BuildMinimalQcow2Header`, `QCOW2_MAGIC = 0x514649FB`, `cluster_bits 9..21`) and fail-closed `ValidateBackingChain` (rejects `..`, absolute escapes, cycles, unknown magic, `cryptMethod != 0`, excessive depth).
+- Layer 0 (`vmm.backend`, `src/backend/{error,hypervisor,mock,smp}.lin`):
+  - Frozen `HypervisorBackend` DIP trait (12 methods: `Capabilities`, `CreateVm`, `DestroyVm`, `MapMemory`, `UnmapMemory`, `CreateVcpu`, `GetRegs`, `SetRegs`, `RunVcpu`, `CompleteMmioRead`, `CompleteIoIn`, `InjectIrq`), consumed by `hvf`, `kvm`, and `oci-runtime`.
+  - Additive `SmpHypervisorBackend` DIP trait (`0.3.0`, 7 methods: `SmpCapabilities`, `VcpuCount`, `GetVcpuState`, `KickVcpu`, `SendIpi`, `DrainPendingIpis`, `SetVcpuAffinity`), `VcpuTopology`, `VcpuState`, `IpiMessage` (`MAX_PENDING_IPIS = 64`), and offline `MockHypervisorBackend`.
+
+## Verified Benchmarks & Cross-Target Gates
+- Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`lin 0.22.0-rc.1`, pure Lin, `0 unsafe`, `0` FFI):
+  - `BenchVmmGuestMemRw4K`: `2.4 us` (2.67x vs 0.1.0), `3.20 GB/s`, `0 B`, `0 allocs`
+  - `BenchVmmVirtioBlkRead512`: `2.7 us` (17.2x vs 0.1.0), `183.6 MB/s`, `0 B`, `0 allocs`
+  - `BenchVmmElf64Load`: `944.3 ns` (4.02x vs 0.1.0), `4.04 GB/s`, `0 B`, `0 allocs`
+  - `BenchVmmVirtioNetTx64`: `656.1 ns`, `93.0 MB/s`, `0 B`, `0 allocs`
+- Cross-target check (`0` warnings, `lin check --deny-warnings --include-tests`): `native`, `x86_64-linux`, `aarch64-linux`, `x86_64-windows`, `wasm32-wasi`, `js-none`; `22` unit/integration tests pass with `lin test --no-cache` and `--race`.
+
+## Honest Scope Boundaries
+- `vmm` is platform-agnostic pure Lin and never invokes `/dev/kvm` ioctl or macOS `Hypervisor.framework` C APIs directly; host hardware virtualization lives in FFI backend packages (`lin-community/kvm`, `lin-community/hvf`) implementing `HypervisorBackend`.
+- `vmm.boot` loads ELF64 and raw kernels and parses Mach-O 32/64/Fat headers (`LC_CODE_SIGNATURE`); ACPI/DeviceTree/XNU boot protocol construction is outside `vmm`.
+- `vmm.qcow2` validates QCOW2 headers and fail-closed backing chains; full L1/L2 cluster block translation is outside `vmm.qcow2`.
+- `RunSmpRoundRobin` schedules vCPUs deterministically in cooperative quanta; parallel OS-thread vCPU loops belong to concrete native backends.
+
+## Lin Syntax Anti-Hallucination Rules
+- Functions use `fun` (not `fn`); methods/traits use `def T { ... }` / `def T: Trait { ... }` (not `impl`).
+- Fallible returns use `T ! E`, `.Ok(v)` / `.Err(e)`, and prefix `try expr` (not postfix `?`).
+- Mutable parameters require explicit `var` at both declaration (`var self`, `var hyp: B`) and call site (`var hyp`).
+- Inline struct fields use `;` or newlines: `VcpuTopology{ sockets: 1u32; coresPerSocket: 4u32; threadsPerCore: 1u32 }`.
+- Loops use `for cond { ... }` / `for x in xs { ... }` (no `while` keyword).
